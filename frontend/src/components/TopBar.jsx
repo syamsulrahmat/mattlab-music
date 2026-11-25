@@ -109,6 +109,7 @@ export const TopBar = ({
   };
   const [searchResults, setSearchResults] = useState({
     tracks: [],
+    lyrics_matches: [],
     albums: [],
     artists: [],
     trending_tracks: [],
@@ -158,6 +159,7 @@ export const TopBar = ({
             top_result: data.top_result || null,
             trending_tracks: Array.isArray(data.trending_tracks) ? data.trending_tracks : [],
             tracks: Array.isArray(data.tracks) ? data.tracks.slice(0, 6) : [],
+            lyrics_matches: Array.isArray(data.lyrics_matches) ? data.lyrics_matches.slice(0, 4) : [],
             albums: Array.isArray(data.albums) ? data.albums.slice(0, 4) : [],
             artists: Array.isArray(data.artists) ? data.artists.slice(0, 4) : [],
             primary_artist: data.primary_artist || null,
@@ -197,6 +199,11 @@ export const TopBar = ({
       (t) => !(topResult?.type === 'track' && topResult.id === t.id)
     );
     filteredTracks.forEach((t) => items.push({ type: 'track', data: t }));
+
+    const filteredLyrics = (searchResults.lyrics_matches || [])
+      .filter((t) => !(topResult?.type === 'track' && topResult.id === t.id))
+      .slice(0, 4);
+    filteredLyrics.forEach((t) => items.push({ type: 'track', data: t }));
 
     const filteredTrending = (searchResults.trending_tracks || [])
       .slice(0, 4)

@@ -299,9 +299,15 @@ export const SearchView = ({
                     </div>
                     <div className="min-w-0 flex-1 overflow-hidden">
                       <div className="flex items-center gap-1.5 sm:gap-2 mb-1 flex-wrap min-w-0 max-w-full">
-                        <span className="inline-block text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-brand-400 bg-brand-500/10 px-2 sm:px-2.5 py-0.5 rounded-full border border-brand-500/20 shrink-0">
-                          Song
-                        </span>
+                        {topResult.matched_in === 'lyrics' ? (
+                          <span className="inline-block text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-purple-300 bg-purple-500/20 px-2 sm:px-2.5 py-0.5 rounded-full border border-purple-500/30 shrink-0">
+                            Matched in Lyrics
+                          </span>
+                        ) : (
+                          <span className="inline-block text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-brand-400 bg-brand-500/10 px-2 sm:px-2.5 py-0.5 rounded-full border border-brand-500/20 shrink-0">
+                            Song
+                          </span>
+                        )}
                         {topResult.is_trending && (
                           <span className="text-[10px] sm:text-[11px] font-semibold text-emerald-400 bg-emerald-500/10 px-2 sm:px-2.5 py-0.5 rounded-full border border-emerald-500/20 flex items-center gap-1 shrink-0">
                             <TrendingUp size={11} />
@@ -325,6 +331,14 @@ export const SearchView = ({
                         <span className="font-semibold text-white/90">{topResult.artist_name}</span>
                         {topResult.album_title ? ` • ${topResult.album_title}` : ''}
                       </p>
+                      {topResult.lyric_snippet && (
+                        <p
+                          className="text-xs text-content-secondary mt-1.5 line-clamp-1 italic bg-white/5 px-2.5 py-1 rounded-md border border-white/5 max-w-xl"
+                          dangerouslySetInnerHTML={{
+                            __html: `"...${topResult.lyric_snippet.replace(/^(\.\.\.)+/, '').replace(/(\.\.\.)+$/, '')}..."`,
+                          }}
+                        />
+                      )}
                     </div>
                   </div>
 
@@ -336,7 +350,13 @@ export const SearchView = ({
                           if (currentTrack?.id === topResult.id) {
                             togglePlay();
                           } else {
-                            playTrack(topResult, results.tracks || [topResult], { isSearchPlay: true });
+                            playTrack(
+                              topResult,
+                              topResult.matched_in === 'lyrics'
+                                ? (results.lyrics_matches || [topResult])
+                                : (results.tracks || [topResult]),
+                              { isSearchPlay: true }
+                            );
                           }
                         }}
                         className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-brand-500 hover:bg-brand-400 text-black flex items-center justify-center shadow-lg transition active:scale-95 group-hover:scale-105"
@@ -653,6 +673,136 @@ export const SearchView = ({
                           )}
                         </button>
                       </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Matched in Lyrics Section */}
+          {results.lyrics_matches &&
+            results.lyrics_matches.filter((t) => !(topResult?.type === 'track' && topResult.id === t.id)).length > 0 && (
+            <section>
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="text-xl font-bold text-content-primary flex items-center gap-2">
+                  <Mic2 size={20} className="text-brand-400" />
+                  <span>Matched in Lyrics</span>
+                </h2>
+                <span className="text-xs text-content-secondary">Found in indexed song lyrics</span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {results.lyrics_matches
+                  .filter((t) => !(topResult?.type === 'track' && topResult.id === t.id))
+                  .map((track) => {
+                  const isCurrentTrack = currentTrack?.id === track.id;
+                  const isPlayingThis = isCurrentTrack && isPlaying;
+                  const isFav = isFavorite(track.id);
+                  return (
+                    <div
+                      key={`lyric-${track.id}`}
+                      onClick={() => playTrack(track, results.lyrics_matches, { isSearchPlay: true })}
+                      onContextMenu={(e) => {
+                        if (onContextMenu) {
+                          e.preventDefault();
+                          onContextMenu(e, 'track', track);
+                        }
+                      }}
+                      className={`flex flex-col p-3 rounded-lg group cursor-pointer transition select-none min-w-0 max-w-full overflow-hidden ${
+                        isCurrentTrack
+                          ? 'bg-surface-elevated2 text-brand-500'
+                          : 'bg-surface-elevated hover:bg-surface-hover text-content-primary'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between min-w-0">
+                        <div className="flex items-center gap-3 truncate min-w-0 flex-1 mr-3">
+                          <img
+                            src={track.cover_url}
+                            alt={track.title}
+                            className="w-11 h-11 rounded object-cover bg-surface-elevated2 shrink-0"
+                          />
+                          <div className="truncate min-w-0 flex-1">
+                            <p className={`text-sm font-medium truncate ${isCurrentTrack ? 'text-brand-500' : 'text-content-primary'}`}>
+                              {track.title}
+                            </p>
+                            <p className="text-xs text-content-secondary truncate mt-0.5">
+                              <span
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (onSelectArtist) onSelectArtist(track.artist_id);
+                                }}
+                                className="hover:text-white hover:underline cursor-pointer"
+                              >
+                                {track.artist_name}
+                              </span>
+                              {' • '}
+                              <span
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (onSelectAlbum) onSelectAlbum(track.album_id);
+                                }}
+                                className="hover:text-white hover:underline cursor-pointer"
+                              >
+                                {track.album_title}
+                              </span>
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {onAddToPlaylist && (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onAddToPlaylist(track);
+                              }}
+                              className="opacity-0 group-hover:opacity-100 p-1.5 text-content-secondary hover:text-white transition"
+                              title="Add to playlist"
+                            >
+                              <Plus size={16} />
+                            </button>
+                          )}
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleFavorite(track.id);
+                            }}
+                            className={`p-1.5 transition ${
+                              isFav ? 'text-brand-500' : 'opacity-0 group-hover:opacity-100 text-content-secondary hover:text-white'
+                            }`}
+                            title={isFav ? 'Remove from Liked Songs' : 'Save to Liked Songs'}
+                          >
+                            <Heart size={16} className={isFav ? 'fill-brand-500' : ''} />
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (isCurrentTrack) {
+                                togglePlay();
+                              } else {
+                                playTrack(track, results.lyrics_matches, { isSearchPlay: true });
+                              }
+                            }}
+                            className={`p-1.5 text-brand-500 transition ${
+                              isCurrentTrack ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                            }`}
+                            title={isPlayingThis ? 'Pause' : 'Play'}
+                          >
+                            {isPlayingThis ? (
+                              <Pause size={18} className="fill-brand-500" />
+                            ) : (
+                              <Play size={18} className="fill-brand-500" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {track.lyric_snippet && (
+                        <div
+                          className="mt-2 text-xs text-content-muted bg-surface-island/70 px-2.5 py-1.5 rounded border border-border-subtle/50 line-clamp-2 italic"
+                          dangerouslySetInnerHTML={{ __html: track.lyric_snippet }}
+                        />
+                      )}
                     </div>
                   );
                 })}

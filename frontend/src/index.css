@@ -311,3 +311,16 @@ html[data-dev-mode="true"] ::selection {
 .animate-spin-slow {
   animation: spin-slow 12s linear infinite;
 }
+
+/* Lyric snippet match highlight: elegant purple-tinted pill overriding browser default neon yellow */
+mark.lyric-highlight,
+mark {
+  background-color: rgba(168, 85, 247, 0.22);
+  color: #f3e8ff;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-style: normal;
+  border: 1px solid rgba(168, 85, 247, 0.35);
+}
+

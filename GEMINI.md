@@ -1,5 +1,17 @@
 # MattLab Guidelines & Custom Rules
 
+## Development Scope & Interaction Discipline
+
+### 1. Inquiries & Question Mode (Zero Premature Commits / Execution)
+- **Read-Only / Inspection Only**: When the user is asking questions, inquiring about an issue, or seeking an explanation, treat the interaction strictly as an inquiry.
+- **No Unsolicited Modifications**: Inspect logs, read source code, and query databases to provide a clear, factual answer, but **NEVER** modify code, apply fixes, or commit changes.
+- **Wait for Direction**: Always report findings first and wait for the user's explicit directive before touching files, writing code, or running mutation tasks.
+
+### 2. Surgical Scope & Transparent Change Layout (Zero Surprise Features)
+- **Transparent Layout Before Changing**: Whenever the user requests a code change, feature, or bugfix, clearly lay out **what needs to change** (specific files, functions, and logic) so the user is never caught off guard.
+- **Zero Unrequested Features**: Strictly implement only what was explicitly asked. NEVER bundle "bonus" features, unsolicited UI tweaks, unnecessary refactoring, or speculative enhancements.
+- **Minimal & Surgical**: Keep all diffs clean, focused, and directly tied to the user's explicit requirements.
+
 ## Slash Commands Protocol
 
 ### 1. `/discuss <topic or idea>`
@@ -54,6 +66,11 @@ Before merging any feature branch or major update into `main`, always present an
 2. **The "Edge Cases" (Unusual Situations)**: Boundary conditions (e.g. empty / incognito localStorage, cold boot, track completion / 0:00 boundary, rapid user interactions).
 3. **The "Regression Checks" (Existing Core Features)**: Verification that critical adjacent features remain completely intact (e.g. queue continuity, new song selection, lyrics sync, scrubber navigation).
 4. **The "Clean Logs Check" (Zero Errors)**: Browser DevTools console inspection (zero uncaught exceptions / red errors) and clean production build verification.
+
+## Community Bulletin Broadcasts
+- **Mandatory Release Announcements**: Whenever releasing updates to production (`push main`), or when requested by the user, automatically post an engaging, user-facing broadcast announcement to the Community Bulletin from the **admin** account (`author_id = 1` in `broadcasts` table in `/mnt/cache/appdata/music-app/music.db`).
+- **Structure**: Catchy headline with emoji (`✨ <Feature Name>`), clear high-level user benefits, bullet points of improvements, and user tips.
+- **Verification**: Always verify the broadcast was inserted successfully and confirm it in the response summary.
 
 ## Continuous Learning & Skill Updates
 - **Proactive Post-Mortem & Improvement Logging**: Whenever a bug, operational pitfall, unexpected container issue, configuration glitch, or major server/media improvement is resolved, always prompt the user to document or automatically append the lesson learned to `mattlab-ops` (`.agents/skills/mattlab-ops/SKILL.md` and `/root/.gemini/antigravity-cli/skills/mattlab-ops/SKILL.md`).

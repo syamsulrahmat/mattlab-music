@@ -62,6 +62,7 @@ async def auth_middleware(request: Request, call_next):
         "/api/wake",
         "/api/library/report-broken",
         "/api/library/health",
+        "/api/scan/webhook/lidarr",
     }
     if (
         request.url.path in public_paths

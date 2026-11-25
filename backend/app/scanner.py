@@ -249,7 +249,9 @@ def scan_music_library() -> Dict[str, Any]:
         album_cache = {(row["title"].lower(), row["artist_id"]): row["id"] for row in cursor.fetchall()}
         conn.commit()
 
-        for root, _, files in os.walk(MUSIC_DIR):
+        for root, dirs, files in os.walk(MUSIC_DIR):
+            # Exclude stems and hidden directories so they are never indexed into the library
+            dirs[:] = [d for d in dirs if d.lower() != "stems" and not d.startswith(".")]
             for file in files:
                 file_path = Path(root) / file
                 if file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:

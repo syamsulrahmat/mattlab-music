@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Play, Pause, DownloadCloud, Sparkles, ChevronRight, TrendingUp, Loader2 } from 'lucide-react';
+import { Play, Pause, DownloadCloud, Sparkles, ChevronRight, TrendingUp, Loader2, Mic2 } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
 
 const formatDuration = (seconds) => {
@@ -96,6 +96,11 @@ export const SearchFloatingModal = ({
     (t) => !(topResult?.type === 'track' && topResult.id === t.id)
   );
 
+  const rawLyrics = results?.lyrics_matches || [];
+  const lyricsMatches = rawLyrics
+    .filter((t) => !(topResult?.type === 'track' && topResult.id === t.id))
+    .slice(0, 4);
+
   const rawTrending = results?.trending_tracks || [];
   const trendingTracks = rawTrending
     .slice(0, 4)
@@ -113,7 +118,12 @@ export const SearchFloatingModal = ({
   const otherArtists = rawArtists.filter((a) => !topArtistId || a.id !== topArtistId);
 
   const totalResults =
-    topResultOffset + tracks.length + trendingTracks.length + albums.length + otherArtists.length;
+    topResultOffset +
+    tracks.length +
+    lyricsMatches.length +
+    trendingTracks.length +
+    albums.length +
+    otherArtists.length;
 
   return (
     <>
@@ -222,9 +232,16 @@ export const SearchFloatingModal = ({
                       {/* Track Details */}
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 mb-1 flex-wrap">
-                          <span className="text-[10px] font-bold uppercase tracking-wider text-brand-400 bg-brand-500/10 px-2 py-0.5 rounded-full border border-brand-500/20">
-                            Song
-                          </span>
+                          {topResult.matched_in === 'lyrics' ? (
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-purple-300 bg-purple-500/20 px-2 py-0.5 rounded-full border border-purple-500/30 flex items-center gap-1">
+                              <Mic2 size={10} />
+                              <span>Matched in Lyrics</span>
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-brand-400 bg-brand-500/10 px-2 py-0.5 rounded-full border border-brand-500/20">
+                              Song
+                            </span>
+                          )}
                           {topResult.is_trending && (
                             <span className="text-[10px] font-semibold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20 flex items-center gap-1">
                               <TrendingUp size={10} />
@@ -247,6 +264,14 @@ export const SearchFloatingModal = ({
                         <p className="text-xs text-content-secondary truncate mt-0.5">
                           {topResult.artist_name} {topResult.album_title ? `• ${topResult.album_title}` : ''}
                         </p>
+                        {topResult.lyric_snippet && (
+                          <p
+                            className="text-[11px] text-content-secondary mt-1.5 line-clamp-1 italic bg-white/5 px-2 py-0.5 rounded border border-white/5"
+                            dangerouslySetInnerHTML={{
+                              __html: `"...${topResult.lyric_snippet.replace(/^(\.\.\.)+/, '').replace(/(\.\.\.)+$/, '')}..."`,
+                            }}
+                          />
+                        )}
                       </div>
                     </div>
 
@@ -417,6 +442,100 @@ export const SearchFloatingModal = ({
             </div>
           )}
 
+          {/* Matched in Lyrics Section */}
+          {lyricsMatches.length > 0 && (
+            <div>
+              <div className="flex items-center justify-between px-3 mb-1.5">
+                <p className="text-[11px] font-bold uppercase text-content-muted tracking-wider flex items-center gap-1.5">
+                  <Mic2 size={12} className="text-purple-400" />
+                  <span>Matched in Lyrics</span>
+                </p>
+                <span className="text-[10px] text-content-subtle">Song lyrics</span>
+              </div>
+              <div className="space-y-1">
+                {lyricsMatches.map((track, idx) => {
+                  const itemIndex = topResultOffset + tracks.length + idx;
+                  const isSelected = selectedIndex === itemIndex;
+                  const isCurrent = currentTrack?.id === track.id;
+                  const isThisPlaying = isCurrent && isPlaying;
+
+                  return (
+                    <div
+                      id={`search-float-item-${itemIndex}`}
+                      key={`float-lyric-${track.id}`}
+                      onMouseEnter={() => setSelectedIndex(itemIndex)}
+                      onClick={() => onSelectTrack(track)}
+                      onContextMenu={(e) => onContextMenu && onContextMenu(e, 'track', track)}
+                      className={`flex flex-col p-2.5 rounded-xl cursor-pointer group transition ${
+                        isSelected ? 'bg-white/15 ring-1 ring-white/20' : 'hover:bg-white/10'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between min-w-0">
+                        <div className="flex items-center gap-3 truncate flex-1 min-w-0">
+                          <div className="relative w-10 h-10 rounded overflow-hidden bg-surface-elevated2 shrink-0 shadow-sm">
+                            <img
+                              src={track.cover_url || '/api/covers/0'}
+                              alt=""
+                              className="w-full h-full object-cover"
+                            />
+                            <div
+                              className={`absolute inset-0 bg-black/60 flex items-center justify-center transition-opacity ${
+                                isThisPlaying
+                                  ? 'opacity-100'
+                                  : isSelected
+                                  ? 'opacity-100'
+                                  : 'opacity-0 group-hover:opacity-100'
+                              }`}
+                            >
+                              {isThisPlaying ? (
+                                <Pause size={16} className="text-white fill-white" />
+                              ) : (
+                                <Play size={16} className="text-white fill-white ml-0.5" />
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="truncate flex-1 min-w-0">
+                            <p
+                              className={`text-sm font-semibold truncate transition ${
+                                isThisPlaying
+                                  ? 'text-brand-400 font-bold'
+                                  : isSelected
+                                  ? 'text-brand-400'
+                                  : 'text-white group-hover:text-brand-400'
+                              }`}
+                            >
+                              {track.title}
+                            </p>
+                            <p className="text-xs text-content-secondary truncate mt-0.5">
+                              {track.artist_name} {track.album_title ? `• ${track.album_title}` : ''}
+                            </p>
+                          </div>
+                        </div>
+
+                        {track.duration_seconds > 0 && (
+                          <span className="text-xs text-content-muted group-hover:text-white shrink-0 ml-3 font-mono">
+                            {formatDuration(track.duration_seconds)}
+                          </span>
+                        )}
+                      </div>
+
+                      {track.lyric_snippet && (
+                        <div className="mt-1.5 pl-13 text-[11px] text-content-secondary line-clamp-1 italic bg-white/5 px-2 py-0.5 rounded border border-white/5">
+                          <span
+                            dangerouslySetInnerHTML={{
+                              __html: `"...${track.lyric_snippet.replace(/^(\.\.\.)+/, '').replace(/(\.\.\.)+$/, '')}..."`,
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Trending Global Hits Section */}
           {trendingTracks.length > 0 && (
             <div>
@@ -429,7 +548,7 @@ export const SearchFloatingModal = ({
               </div>
               <div className="space-y-1">
                 {trendingTracks.map((track, idx) => {
-                  const itemIndex = topResultOffset + tracks.length + idx;
+                  const itemIndex = topResultOffset + tracks.length + lyricsMatches.length + idx;
                   const isSelected = selectedIndex === itemIndex;
                   const isCurrent = currentTrack?.id === track.id;
                   const isThisPlaying = isCurrent && isPlaying;
@@ -543,7 +662,8 @@ export const SearchFloatingModal = ({
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                 {albums.map((album, idx) => {
-                  const itemIndex = topResultOffset + tracks.length + trendingTracks.length + idx;
+                  const itemIndex =
+                    topResultOffset + tracks.length + lyricsMatches.length + trendingTracks.length + idx;
                   const isSelected = selectedIndex === itemIndex;
                   return (
                     <div
@@ -590,7 +710,12 @@ export const SearchFloatingModal = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                 {otherArtists.map((artist, idx) => {
                   const itemIndex =
-                    topResultOffset + tracks.length + trendingTracks.length + albums.length + idx;
+                    topResultOffset +
+                    tracks.length +
+                    lyricsMatches.length +
+                    trendingTracks.length +
+                    albums.length +
+                    idx;
                   const isSelected = selectedIndex === itemIndex;
                   return (
                     <div
@@ -637,6 +762,7 @@ export const SearchFloatingModal = ({
                 const requestIndex =
                   topResultOffset +
                   tracks.length +
+                  lyricsMatches.length +
                   trendingTracks.length +
                   albums.length +
                   otherArtists.length;

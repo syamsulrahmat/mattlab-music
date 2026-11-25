@@ -588,7 +588,9 @@ async def search_library(
 
     cleaned_q = q.strip()
     norm_q = normalize_search(cleaned_q)
-    tokens = [t.strip() for t in cleaned_q.split() if t.strip()]
+    # Extract word tokens, cleanly stripping separator punctuation (-, |, /, ,, etc.)
+    import re
+    tokens = [t.strip() for t in re.findall(r"[\w']+", cleaned_q) if t.strip()]
     norm_tokens = [normalize_search(t) for t in tokens if normalize_search(t)]
     if not tokens or not norm_tokens:
         return {"query": q, "tracks": [], "lyrics_matches": [], "albums": [], "artists": []}
@@ -645,19 +647,29 @@ async def search_library(
                     SELECT 
                         t.id, t.title, t.track_number, t.duration_seconds,
                         t.file_format, t.bitrate, t.mtime, t.gain_db, t.lufs_i,
+                        COALESCE(t.popularity, 0) AS popularity,
+                        COALESCE(t.play_count, 0) AS play_count,
                         a.id AS album_id, a.title AS album_title, a.cover_path,
                         ar.id AS artist_id, ar.name AS artist_name,
-                        snippet(tracks_lyrics_fts, 4, '<mark class="bg-brand-500/25 text-brand-300 font-semibold px-0.5 rounded">', '</mark>', '...', 10) AS lyric_snippet,
+                        snippet(tracks_lyrics_fts, 4, '<mark class="lyric-highlight">', '</mark>', '...', 10) AS lyric_snippet,
                         bm25(tracks_lyrics_fts) AS rank
                     FROM tracks_lyrics_fts fts
                     JOIN tracks t ON fts.track_id = t.id
                     JOIN albums a ON t.album_id = a.id
                     JOIN artists ar ON t.artist_id = ar.id
                     WHERE tracks_lyrics_fts MATCH ?
-                    ORDER BY rank ASC
-                    LIMIT 20
-                """, (fts_q,))
+                    ORDER BY 
+                        (CASE WHEN lower(fts.plain_lyrics) LIKE ? THEN 0 ELSE 1 END) ASC,
+                        (COALESCE(t.popularity, 0) * 0.5 + COALESCE(t.play_count, 0) * 5) DESC,
+                        rank ASC
+                    LIMIT 40
+                """, (fts_q, f"%{cleaned_q.lower()}%"))
+                seen_track_ids = set()
                 for row in cursor.fetchall():
+                    tid = row["id"]
+                    if tid in seen_track_ids:
+                        continue
+                    seen_track_ids.add(tid)
                     item = {
                         **dict(row),
                         "cover_url": make_cover_url(row["album_id"], row["cover_path"]),
@@ -665,19 +677,24 @@ async def search_library(
                         "matched_in": "lyrics",
                     }
                     lyrics_matches.append(item)
+                    if len(lyrics_matches) >= 20:
+                        break
             except Exception as e:
                 logger.warning(f"[Search] FTS5 lyrics search error: {e}")
 
         # Smart merge of metadata matches and lyrics matches
+        # Direct metadata tracks stay in `tracks`; pure lyric matches stay isolated in `lyrics_matches`
         tracks_by_id = {t["id"]: t for t in tracks}
+        pure_lyrics_matches = []
         for lm in lyrics_matches:
             if lm["id"] in tracks_by_id:
-                # Track matched both title/artist and lyrics
+                # Track matched both title/artist and lyrics: annotate snippet
                 tracks_by_id[lm["id"]]["lyric_snippet"] = lm["lyric_snippet"]
                 tracks_by_id[lm["id"]]["matched_in"] = "title_and_lyrics"
             else:
-                # Track matched specifically by lyrics - append to general tracks list as well
-                tracks.append(lm)
+                # Pure lyric match: isolate in dedicated lyrics_matches list
+                pure_lyrics_matches.append(lm)
+        lyrics_matches = pure_lyrics_matches
 
         # 3. Search albums matching tokens with accent/punctuation folding
         album_where_clauses = ["(norm(a.title) LIKE ? OR norm(ar.name) LIKE ?)" for _ in norm_tokens]
@@ -1176,11 +1193,13 @@ async def search_library(
     # 7. Spotify-grade Top Result (Best Match) determination
     top_result = None
 
-    # Priority 1: Check if top trending track title starts with query (e.g. query "train" -> "Training Season" by Dua Lipa)
-    if trending_tracks and trending_tracks[0]["title"].lower().startswith(cleaned_q.lower()):
+    # Priority 1: Exact local track title match (e.g. query "lover girl" -> Laufey's "Lover Girl")
+    exact_local_track = next((t for t in tracks if t["title"].strip().lower() == cleaned_q.lower()), None)
+    if exact_local_track:
         top_result = {
             "type": "track",
-            **trending_tracks[0],
+            **exact_local_track,
+            "in_library": True,
         }
     # Priority 2: Exact Artist Match (e.g. query "eminem" or "dua lipa")
     elif primary_artist and cleaned_q.lower() == primary_artist["name"].strip().lower():
@@ -1193,7 +1212,28 @@ async def search_library(
             "album_count": primary_artist.get("album_count", 0),
             "in_library": True,
         }
-    # Priority 3: General trending track match
+    # Priority 3: Local track title starts with query (e.g. "blank sp" -> "Blank Space")
+    elif tracks and tracks[0]["title"].lower().startswith(cleaned_q.lower()):
+        top_result = {
+            "type": "track",
+            **tracks[0],
+            "in_library": True,
+        }
+    # Priority 4: Trending track title starts with query
+    elif trending_tracks and trending_tracks[0]["title"].lower().startswith(cleaned_q.lower()):
+        top_result = {
+            "type": "track",
+            **trending_tracks[0],
+        }
+    # Priority 5: Top Lyric Match (e.g. "nice to meet you" -> "Blank Space" by Taylor Swift)
+    elif lyrics_matches:
+        top_result = {
+            "type": "track",
+            **lyrics_matches[0],
+            "matched_in": "lyrics",
+            "in_library": True,
+        }
+    # Priority 6: General trending track match
     elif trending_tracks:
         first_trending = trending_tracks[0]
         t_low = first_trending["title"].lower()
@@ -1214,13 +1254,11 @@ async def search_library(
                 "in_library": True,
             }
 
-    # C. Fallback to top local song if no top_result yet
+    # Priority 7: Fallback to top local song if no top_result yet
     if not top_result and tracks:
-        exact_track = next((t for t in tracks if t["title"].strip().lower() == cleaned_q.lower()), None)
-        chosen = exact_track or tracks[0]
         top_result = {
             "type": "track",
-            **chosen,
+            **tracks[0],
             "in_library": True,
         }
 
