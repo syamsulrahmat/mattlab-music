@@ -226,6 +226,20 @@ def init_db() -> None:
             last_read_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
 
+        CREATE TABLE IF NOT EXISTS shared_tracks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            share_token TEXT UNIQUE NOT NULL,
+            track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+            created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP NULL,
+            plays_count INTEGER DEFAULT 0,
+            last_played_at TIMESTAMP NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_shared_tracks_token ON shared_tracks(share_token);
+        CREATE INDEX IF NOT EXISTS idx_shared_tracks_track_id ON shared_tracks(track_id);
+
         CREATE INDEX IF NOT EXISTS idx_broadcast_comments_bid ON broadcast_comments(broadcast_id);
 
         CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album_id);

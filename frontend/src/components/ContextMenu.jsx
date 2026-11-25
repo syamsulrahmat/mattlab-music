@@ -2,7 +2,7 @@ import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { 
   Play, Pause, Plus, Heart, ListPlus, Disc3, Mic2, CornerDownRight, Trash2,
-  ListMusic, RefreshCw, ExternalLink, Edit2, Copy, Loader2, Mic, MicOff, UserCheck, X
+  ListMusic, RefreshCw, ExternalLink, Edit2, Copy, Loader2, Mic, MicOff, UserCheck, X, Share2
 } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
 import { useDevFlags } from '../context/FlagsContext';
@@ -29,6 +29,7 @@ export const ContextMenu = ({
   onPromptTakeOwnership,
   onCreatePlaylistPrompt,
   onImportSpotifyPrompt,
+  onShareTrack,
 }) => {
   const menuRef = useRef(null);
   const { 
@@ -386,6 +387,19 @@ export const ContextMenu = ({
             </button>
           )}
 
+          {!isMulti && onShareTrack && (
+            <button
+              onClick={() => {
+                onClose();
+                onShareTrack(data);
+              }}
+              className="w-full text-left px-3.5 py-2 hover:bg-surface-hover hover:text-content-primary flex items-center gap-2.5 transition text-content-secondary hover:text-white"
+            >
+              <Share2 size={15} className="text-purple-400" />
+              <span>Share song</span>
+            </button>
+          )}
+
           {(data.onDelete || data.onRemoveFromPlaylist) && (
             <>
               <div className="h-[1px] bg-white/10 my-1 mx-2" />
@@ -533,6 +547,19 @@ export const ContextMenu = ({
             >
               <Mic2 size={15} className="text-content-secondary" />
               <span>Go to artist</span>
+            </button>
+          )}
+
+          {!isMulti && onShareTrack && (
+            <button
+              onClick={() => {
+                onClose();
+                onShareTrack(data);
+              }}
+              className="w-full text-left px-3.5 py-2 hover:bg-surface-hover hover:text-content-primary flex items-center gap-2.5 transition text-content-secondary hover:text-white"
+            >
+              <Share2 size={15} className="text-purple-400" />
+              <span>Share song</span>
             </button>
           )}
 

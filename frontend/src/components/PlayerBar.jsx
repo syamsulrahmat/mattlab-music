@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { 
   Play, Pause, SkipBack, SkipForward, Shuffle, Repeat, Repeat1, 
   Volume2, VolumeX, ListMusic, Heart, Mic2, MicOff, PictureInPicture2,
-  Loader2, X, Disc3
+  Loader2, X, Disc3, Share2
 } from 'lucide-react';
 import { usePlayer, resolveCoverUrl } from '../context/PlayerContext';
 import { TimelineScrubber } from './TimelineScrubber';
@@ -28,7 +28,8 @@ export const PlayerBar = ({
   onSelectArtist,
   onContextMenu,
   onSelectTab,
-  onCloseNowPlaying
+  onCloseNowPlaying,
+  onShareTrack,
 }) => {
   const {
     currentTrack,
@@ -197,6 +198,15 @@ export const PlayerBar = ({
               >
                 <Heart size={18} className={isFav ? 'fill-brand-500' : ''} />
               </button>
+              {onShareTrack && (
+                <button
+                  onClick={() => onShareTrack(currentTrack)}
+                  className="p-1.5 transition text-content-secondary hover:text-content-primary shrink-0"
+                  title="Share Song"
+                >
+                  <Share2 size={18} />
+                </button>
+              )}
             </>
           ) : (
             <div className="flex items-center gap-3 text-xs text-content-subtle">

@@ -1,13 +1,16 @@
 from pathlib import Path
+import logging
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app.database import init_db
+from app.database import init_db, get_db
 from app.auth import get_user_from_request, get_user_count
-from app.routes import stream, library, scan, playlists, lyrics, request_music, auth_routes, spotify_sync, karaoke, bug_reports, dev_repair, bulletin, user_routes
+from app.routes import stream, library, scan, playlists, lyrics, request_music, auth_routes, spotify_sync, karaoke, bug_reports, dev_repair, bulletin, user_routes, share
+
+logger = logging.getLogger("main")
 
 app = FastAPI(
     title="MattLab Music App API",
@@ -66,6 +69,8 @@ async def auth_middleware(request: Request, call_next):
     }
     if (
         request.url.path in public_paths
+        or request.url.path.startswith("/api/public/")
+        or request.url.path.startswith("/share/")
         or request.url.path.startswith("/api/avatars/")
         or request.url.path.startswith("/api/covers/")
         or request.url.path.startswith("/api/visualizers/")
@@ -119,6 +124,7 @@ app.include_router(bug_reports.router, prefix="/api")
 app.include_router(dev_repair.router, prefix="/api/dev/repair")
 app.include_router(bulletin.router, prefix="/api")
 app.include_router(user_routes.router, prefix="/api")
+app.include_router(share.router, prefix="/api")
 
 class ClientError(BaseModel):
     type: str = ""
@@ -131,6 +137,56 @@ def client_error_endpoint(data: ClientError):
     return {"status": "ok"}
 
 FRONTEND_DIST = Path("/app/frontend_dist")
+
+@app.get("/share/{share_token}", response_class=HTMLResponse)
+async def serve_share_page(share_token: str, request: Request):
+    """Serve SPA index.html with dynamically injected Open Graph meta tags for social media link unfurling."""
+    index_file = FRONTEND_DIST / "index.html"
+    if not index_file.exists():
+        return HTMLResponse("<!DOCTYPE html><html><head><title>MattLab Music</title></head><body>MattLab Music Share</body></html>")
+
+    html_content = index_file.read_text(encoding="utf-8")
+
+    try:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT t.title, ar.name AS artist_name, a.title AS album_title, a.id AS album_id
+                FROM shared_tracks st
+                JOIN tracks t ON st.track_id = t.id
+                JOIN albums a ON t.album_id = a.id
+                JOIN artists ar ON t.artist_id = ar.id
+                WHERE st.share_token = ?
+            """, (share_token,))
+            row = cursor.fetchone()
+
+        if row:
+            base_url = str(request.base_url).rstrip("/")
+            title = f"{row['title']} - {row['artist_name']}"
+            desc = f"Listen to {row['title']} by {row['artist_name']} ({row['album_title']}) on MattLab Music"
+            cover_url = f"{base_url}/api/covers/{row['album_id']}"
+            share_url = f"{base_url}/share/{share_token}"
+
+            og_tags = f"""
+    <!-- Open Graph / Social Media Meta Tags -->
+    <title>{title} | MattLab Music</title>
+    <meta property="og:title" content="{title}" />
+    <meta property="og:description" content="{desc}" />
+    <meta property="og:image" content="{cover_url}" />
+    <meta property="og:url" content="{share_url}" />
+    <meta property="og:type" content="music.song" />
+    <meta property="og:site_name" content="MattLab Music" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="{title}" />
+    <meta name="twitter:description" content="{desc}" />
+    <meta name="twitter:image" content="{cover_url}" />
+            """
+            html_content = html_content.replace("</head>", f"{og_tags}\n</head>")
+    except Exception as e:
+        logger.warning(f"[Share] Meta tag injection error: {e}")
+
+    return HTMLResponse(content=html_content)
+
 if FRONTEND_DIST.exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
 else:

@@ -349,6 +349,7 @@ def fetch_spotify_playlist_data(playlist_id: str) -> Dict[str, Any]:
                     "description": getattr(pl, "description", "") or "",
                     "cover_url": cover_url,
                     "tracks": tracks,
+                    "is_partial": False,
                 }
             else:
                 raise SpotifySourceUnavailableError("empty", "This Spotify playlist currently has no tracks.")
@@ -439,6 +440,7 @@ def fetch_spotify_playlist_data(playlist_id: str) -> Dict[str, Any]:
             "description": description,
             "cover_url": cover_url,
             "tracks": tracks,
+            "is_partial": True,
         }
     except SpotifySourceUnavailableError:
         raise
@@ -801,7 +803,18 @@ def sync_single_spotify_playlist(playlist_id: int, playlist_data: Optional[Dict[
         existing_rows = {r["spotify_track_id"]: dict(r) for r in cursor.fetchall()}
 
         # 1. Prune tracks that dropped off the Spotify playlist/chart
-        removed_ids = [sid for sid in existing_rows if sid not in current_spotify_set]
+        is_partial_scrape = bool(playlist_data.get("is_partial", False))
+        if is_partial_scrape:
+            # Partial scrape fallback (e.g. embed scraper capped at 100 tracks).
+            # NEVER prune tracks that were outside the partial window!
+            max_returned_pos = len(tracks)
+            removed_ids = [
+                sid for sid, r in existing_rows.items()
+                if sid not in current_spotify_set and (r.get("position") or 0) < max_returned_pos
+            ]
+        else:
+            removed_ids = [sid for sid in existing_rows if sid not in current_spotify_set]
+
         if removed_ids:
             placeholders = ",".join("?" for _ in removed_ids)
             cursor.execute(

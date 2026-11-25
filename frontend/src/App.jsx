@@ -27,6 +27,8 @@ import { RequestMusicModal } from './components/RequestMusicModal';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { SetupAdminModal } from './components/SetupAdminModal';
 import { LoginModal } from './components/LoginModal';
+import { ShareModal } from './components/ShareModal';
+import { PublicSharePlayer } from './components/PublicSharePlayer';
 import { UserManagementModal } from './components/UserManagementModal';
 import { SettingsModal } from './components/SettingsModal';
 import { ConfirmModal } from './components/ConfirmModal';
@@ -56,6 +58,24 @@ const MainAppContent = () => {
   const [isLyricsOpen, setIsLyricsOpen] = useState(false);
   const lyricsOpenedByFsRef = useRef(false);
   const [detailTitle, setDetailTitle] = useState('');
+
+  // Public Share URL Detection
+  const shareMatch = typeof window !== 'undefined' && window.location.pathname.match(/^\/share\/([a-zA-Z0-9_-]+)/);
+  const shareToken = shareMatch ? shareMatch[1] : null;
+
+  // Share Modal State
+  const [isShareModalOpen, setIsShareModalOpen] = useState(false);
+  const [trackToShare, setTrackToShare] = useState(null);
+
+  const handleShareTrack = useCallback((track) => {
+    if (!track) return;
+    setTrackToShare(track);
+    setIsShareModalOpen(true);
+  }, []);
+
+  const handleCloseShareModal = useCallback(() => {
+    setIsShareModalOpen(false);
+  }, []);
 
   // Layout & Context States
   const [albums, setAlbums] = useState([]);
@@ -1365,6 +1385,18 @@ const MainAppContent = () => {
     return <SetupAdminModal />;
   }
 
+  // Handle Public Shared Track Link (Zero Login Required)
+  if (shareToken) {
+    return (
+      <PublicSharePlayer
+        shareToken={shareToken}
+        onOpenApp={() => {
+          window.location.href = '/';
+        }}
+      />
+    );
+  }
+
   if (!isAuthenticated) {
     return <LoginModal />;
   }
@@ -1639,6 +1671,7 @@ const MainAppContent = () => {
           onContextMenu={handleOpenContextMenu}
           onSelectTab={handleSelectTab}
           onCloseNowPlaying={handleCloseNowPlaying}
+          onShareTrack={handleShareTrack}
         />
 
         {/* Mobile Bottom Navigation Bar (Hidden when lyrics view is open) */}
@@ -1678,8 +1711,16 @@ const MainAppContent = () => {
           onPromptTakeOwnership={(pl) => setPlaylistToTakeOwnership(pl)}
           onCreatePlaylistPrompt={handleOpenCreatePlaylist}
           onImportSpotifyPrompt={handleOpenImportSpotify}
+          onShareTrack={handleShareTrack}
         />
       )}
+
+      {/* Share Song Modal */}
+      <ShareModal
+        track={trackToShare}
+        isOpen={isShareModalOpen}
+        onClose={handleCloseShareModal}
+      />
 
       {/* Add to Playlist Modal */}
       <AddToPlaylistModal
