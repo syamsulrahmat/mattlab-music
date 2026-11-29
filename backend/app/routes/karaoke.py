@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import shutil
 import asyncio
 import urllib.request
 import urllib.error
@@ -37,11 +38,48 @@ def stream_file_chunks(file_path: Path, start: int, length: int, chunk_size: int
             bytes_left -= len(chunk)
             yield chunk
 
+def _get_mp3_duration(file_path: Path) -> float:
+    """Fast in-process MP3 duration lookup via mutagen."""
+    try:
+        from mutagen.mp3 import MP3
+        return float(MP3(str(file_path)).info.length or 0.0)
+    except Exception:
+        return 0.0
+
+
 def check_stems_exist(track_id: int) -> bool:
     track_dir = KARAOKE_DIR / str(track_id)
     inst = track_dir / "instrumental.mp3"
     voc = track_dir / "vocals.mp3"
-    return inst.exists() and voc.exists() and inst.stat().st_size > 1024 and voc.stat().st_size > 1024
+    if not (inst.exists() and voc.exists() and inst.stat().st_size > 1024 and voc.stat().st_size > 1024):
+        return False
+
+    # Staleness & duration guard: invalidate cached stems if source track was replaced/healed
+    # or if stem duration diverges significantly from the source track duration.
+    try:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT mtime, duration_seconds FROM tracks WHERE id = ?", (track_id,))
+            row = cursor.fetchone()
+        if row:
+            stem_mtime = inst.stat().st_mtime
+            track_mtime = row["mtime"] or 0
+            if track_mtime > stem_mtime + 60:
+                print(f"[Karaoke] Purging stale stems for track #{track_id} (source audio replaced after stem generation)", flush=True)
+                shutil.rmtree(track_dir, ignore_errors=True)
+                return False
+
+            track_dur = row["duration_seconds"] or 0
+            if track_dur > 0:
+                stem_dur = _get_mp3_duration(inst)
+                if stem_dur > 0 and abs(stem_dur - track_dur) > 3.0:
+                    print(f"[Karaoke] Purging duration-mismatched stems for track #{track_id} (stem={stem_dur:.1f}s vs track={track_dur:.1f}s)", flush=True)
+                    shutil.rmtree(track_dir, ignore_errors=True)
+                    return False
+    except Exception:
+        pass
+
+    return True
 
 def query_demucs_service(endpoint: str, method: str = "GET", payload: Optional[dict] = None) -> Dict[str, Any]:
     url = f"{DEMUCS_SERVICE_URL}{endpoint}"
