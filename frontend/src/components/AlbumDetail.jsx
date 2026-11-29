@@ -198,8 +198,20 @@ export const AlbumDetail = ({
 
       // 3. Plain ArrowUp / ArrowDown to switch selected song & scroll into view
       if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) {
-        if (currentTracks.length === 0) return;
+        if (currentTracks.length === 0 || currentSelectedIds.size === 0) return;
+
+        // Only hijack arrow keys if the selected track is visible in the viewport;
+        // otherwise let the browser perform natural keyboard scrolling.
+        const anchorTrack =
+          (currentLastIdx !== null && currentLastIdx >= 0 && currentTracks[currentLastIdx]) ||
+          currentTracks.find((t) => currentSelectedIds.has(t.id));
+        const anchorEl = anchorTrack ? document.querySelector(`[data-track-id="${anchorTrack.id}"]`) : null;
+        if (!anchorEl || anchorEl.offsetParent === null) return;
+        const rect = anchorEl.getBoundingClientRect();
+        if (rect.bottom < 0 || rect.top > window.innerHeight) return;
+
         e.preventDefault();
+        const scrollBehavior = e.repeat ? 'auto' : 'smooth';
 
         if (e.code === 'ArrowDown') {
           let nextIdx = 0;
@@ -227,7 +239,7 @@ export const AlbumDetail = ({
             lastSelectedTrackIdxRef.current = nextIdx;
 
             const el = document.querySelector(`[data-track-id="${nextTrack.id}"]`);
-            if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+            if (el) el.scrollIntoView({ block: 'nearest', behavior: scrollBehavior });
           }
         } else if (e.code === 'ArrowUp') {
           let prevIdx = currentTracks.length - 1;
@@ -255,7 +267,7 @@ export const AlbumDetail = ({
             lastSelectedTrackIdxRef.current = prevIdx;
 
             const el = document.querySelector(`[data-track-id="${prevTrack.id}"]`);
-            if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+            if (el) el.scrollIntoView({ block: 'nearest', behavior: scrollBehavior });
           }
         }
         return;

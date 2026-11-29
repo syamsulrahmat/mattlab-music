@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { 
   Play, Pause, Volume2, VolumeX, Mic2, MicOff, Share2, Copy, Check, 
-  ExternalLink, Sparkles, Globe, Loader2, Music2, AlertCircle, RotateCcw
+  ExternalLink, Sparkles, Globe, Loader2, Music2, AlertCircle, RotateCcw, Clock
 } from 'lucide-react';
 import { MattLabLogo } from './MattLabLogo';
 import { parseLrc, formatPlainLyrics } from '../utils/lyrics';
@@ -17,6 +17,7 @@ export const PublicSharePlayer = ({ shareToken, onOpenApp }) => {
   const [track, setTrack] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [isExpired, setIsExpired] = useState(false);
 
   // Playback States
   const [isPlaying, setIsPlaying] = useState(false);
@@ -74,12 +75,18 @@ export const PublicSharePlayer = ({ shareToken, onOpenApp }) => {
 
     setIsLoading(true);
     setError(null);
+    setIsExpired(false);
 
     fetch(`/api/public/share/${shareToken}`)
       .then(async (res) => {
+        if (res.status === 410) {
+          setIsExpired(true);
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.detail || 'This share link has expired.');
+        }
         if (!res.ok) {
           const data = await res.json().catch(() => ({}));
-          throw new Error(data.detail || 'This shared link does not exist or has expired.');
+          throw new Error(data.detail || 'This shared link does not exist or has been revoked.');
         }
         return res.json();
       })
@@ -430,9 +437,6 @@ export const PublicSharePlayer = ({ shareToken, onOpenApp }) => {
 
     // 1. If stems are already available, crossfade immediately with zero network delay!
     if (track.has_karaoke) {
-      if (track.has_lyrics) {
-        setIsLyricsOpen(true);
-      }
       crossfadeToSource(instrumentalUrl, true);
       return;
     }
@@ -448,9 +452,6 @@ export const PublicSharePlayer = ({ shareToken, onOpenApp }) => {
       if (data.exists || data.status === 'ready') {
         setIsKaraokeLoading(false);
         setKaraokeStatusMessage(null);
-        if (track.has_lyrics) {
-          setIsLyricsOpen(true);
-        }
         crossfadeToSource(instrumentalUrl, true);
         return;
       }
@@ -485,9 +486,6 @@ export const PublicSharePlayer = ({ shareToken, onOpenApp }) => {
             clearInterval(karaokePollTimerRef.current);
             setIsKaraokeLoading(false);
             setKaraokeStatusMessage(null);
-            if (track.has_lyrics) {
-              setIsLyricsOpen(true);
-            }
             crossfadeToSource(instrumentalUrl, true);
           } else if (pollData.progress) {
             setKaraokeProgress(pollData.progress);
@@ -613,23 +611,47 @@ export const PublicSharePlayer = ({ shareToken, onOpenApp }) => {
     );
   }
 
-  // Render Error State
+  // Render Error / Expired State
   if (error || !track) {
     return (
       <div className="flex flex-col items-center justify-center min-h-screen bg-surface-base text-white p-6 text-center">
-        <div className="w-16 h-16 rounded-full bg-red-500/10 border border-red-500/20 flex items-center justify-center text-red-400 mb-4">
-          <AlertCircle size={32} />
+        <div className={`w-16 h-16 rounded-full border flex items-center justify-center mb-4 ${
+          isExpired
+            ? 'bg-amber-500/10 border-amber-500/20 text-amber-400'
+            : 'bg-red-500/10 border-red-500/20 text-red-400'
+        }`}>
+          {isExpired ? <Clock size={32} /> : <AlertCircle size={32} />}
         </div>
-        <h1 className="text-2xl font-bold mb-2">Song Unavailable</h1>
+        <h1 className="text-2xl font-bold mb-2">
+          {isExpired ? 'Share Link Expired' : 'Song Unavailable'}
+        </h1>
         <p className="text-sm text-content-secondary max-w-sm mb-6">
-          {error || 'This link may have been revoked or is no longer valid.'}
+          {isExpired
+            ? 'This public share link has expired. Ask the sender for a new link, or sign in if you have a MattLab Music account.'
+            : (error || 'This link may have been revoked or is no longer valid.')}
         </p>
-        <a
-          href="/"
-          className="px-6 py-2.5 rounded-full bg-white/10 hover:bg-white/20 text-white font-bold text-xs transition"
-        >
-          Go to MattLab Music Home
-        </a>
+        <div className="flex items-center gap-3">
+          {isExpired && (
+            <button
+              onClick={() => {
+                // Save pending share URL so after login they get handed off directly to the song
+                try {
+                  sessionStorage.setItem('mattlab_pending_share_url', window.location.pathname);
+                } catch (_) {}
+                window.location.href = '/';
+              }}
+              className="px-6 py-2.5 rounded-full bg-brand-500 hover:bg-brand-400 text-black font-bold text-xs transition shadow-lg"
+            >
+              Sign In to MattLab Music
+            </button>
+          )}
+          <a
+            href="/"
+            className="px-6 py-2.5 rounded-full bg-white/10 hover:bg-white/20 text-white font-bold text-xs transition"
+          >
+            Go to Home
+          </a>
+        </div>
       </div>
     );
   }

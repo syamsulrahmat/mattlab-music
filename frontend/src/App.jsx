@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { Check, AlertCircle } from 'lucide-react';
 import { TopBar } from './components/TopBar';
@@ -29,6 +29,7 @@ import { SetupAdminModal } from './components/SetupAdminModal';
 import { LoginModal } from './components/LoginModal';
 import { ShareModal } from './components/ShareModal';
 import { PublicSharePlayer } from './components/PublicSharePlayer';
+import { PublicSharePlaylistPlayer } from './components/PublicSharePlaylistPlayer';
 import { UserManagementModal } from './components/UserManagementModal';
 import { SettingsModal } from './components/SettingsModal';
 import { ConfirmModal } from './components/ConfirmModal';
@@ -59,17 +60,38 @@ const MainAppContent = () => {
   const lyricsOpenedByFsRef = useRef(false);
   const [detailTitle, setDetailTitle] = useState('');
 
-  // Public Share URL Detection
-  const shareMatch = typeof window !== 'undefined' && window.location.pathname.match(/^\/share\/([a-zA-Z0-9_-]+)/);
-  const shareToken = shareMatch ? shareMatch[1] : null;
+  // Public Share URL Detection (supports direct /share/... or post-login handoff from expired link)
+  const sharePathCandidate = (() => {
+    if (typeof window === 'undefined') return '';
+    if (window.location.pathname.startsWith('/share/')) return window.location.pathname;
+    try {
+      return sessionStorage.getItem('mattlab_pending_share_url') || '';
+    } catch {
+      return '';
+    }
+  })();
+  const sharePlaylistMatch = sharePathCandidate.match(/^\/share\/playlist\/([a-zA-Z0-9_-]+)/);
+  const sharePlaylistToken = sharePlaylistMatch ? sharePlaylistMatch[1] : null;
+  const shareTrackMatch = !sharePlaylistToken ? sharePathCandidate.match(/^\/share\/([a-zA-Z0-9_-]+)/) : null;
+  const shareToken = shareTrackMatch ? shareTrackMatch[1] : null;
+  const resolvedShareRef = useRef(null);
 
   // Share Modal State
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [trackToShare, setTrackToShare] = useState(null);
+  const [playlistToShare, setPlaylistToShare] = useState(null);
 
   const handleShareTrack = useCallback((track) => {
     if (!track) return;
+    setPlaylistToShare(null);
     setTrackToShare(track);
+    setIsShareModalOpen(true);
+  }, []);
+
+  const handleSharePlaylist = useCallback((playlist) => {
+    if (!playlist) return;
+    setTrackToShare(null);
+    setPlaylistToShare(playlist);
     setIsShareModalOpen(true);
   }, []);
 
@@ -120,14 +142,27 @@ const MainAppContent = () => {
   const [isResizingRight, setIsResizingRight] = useState(false);
   const resizeRef = useRef({ side: null, startX: 0, startWidth: 0 });
   const mainContentRef = useRef(null);
+  const savedScrollBeforeLyricsRef = useRef(0);
   const previousTabBeforePlayingRef = useRef('home');
 
   // Auto-scroll main stage to top on navigation/view change
   useEffect(() => {
+    savedScrollBeforeLyricsRef.current = 0;
     if (mainContentRef.current) {
       mainContentRef.current.scrollTo({ top: 0, left: 0, behavior: 'instant' });
     }
   }, [activeTab, selectedAlbumId, selectedArtistId, selectedPlaylistId, selectedProfileUserId]);
+
+  // Restore previous scroll position synchronously before paint when exiting Lyrics View
+  useLayoutEffect(() => {
+    if (!isLyricsOpen && mainContentRef.current) {
+      mainContentRef.current.scrollTo({
+        top: savedScrollBeforeLyricsRef.current || 0,
+        left: 0,
+        behavior: 'instant',
+      });
+    }
+  }, [isLyricsOpen]);
 
   // When Search tab is selected or active, automatically scroll to top and focus the search input
   useEffect(() => {
@@ -337,6 +372,7 @@ const MainAppContent = () => {
   const {
     currentTrack,
     isPlaying,
+    playTrack,
     togglePlay,
     seek,
     currentTime,
@@ -1153,6 +1189,50 @@ const MainAppContent = () => {
     navigateTo({ tab: 'playlist-detail', playlistId, isLyricsOpen: false });
   };
 
+  // Logged-in User Seamless Handoff & Expiration Immunity for Share Links
+  useEffect(() => {
+    if (!isAuthenticated || (!shareToken && !sharePlaylistToken)) return;
+
+    const shareType = sharePlaylistToken ? 'playlist' : 'track';
+    const tokenVal = sharePlaylistToken || shareToken;
+    const key = `${shareType}:${tokenVal}`;
+    if (resolvedShareRef.current === key) return;
+    resolvedShareRef.current = key;
+
+    try {
+      sessionStorage.removeItem('mattlab_pending_share_url');
+    } catch (_) {}
+
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/share/')) {
+      window.history.replaceState(null, '', '/');
+    }
+
+    fetch(`/api/share/resolve/${shareType}/${tokenVal}`, { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!data) {
+          showToast('⚠️ Shared link could not be found.');
+          return;
+        }
+        if (data.type === 'track' && data.track) {
+          playTrack(data.track, [data.track], 0);
+          if (data.expired_for_public) {
+            showToast(`🔓 Public link expired for guests — opened "${data.track.title}" via your MattLab account`);
+          } else {
+            showToast(`🎵 Playing shared song: ${data.track.title}`);
+          }
+        } else if (data.type === 'playlist' && data.playlist_id) {
+          handleSelectPlaylist(data.playlist_id);
+          if (data.expired_for_public) {
+            showToast(`🔓 Public link expired for guests — opened "${data.name}" via your MattLab account`);
+          } else {
+            showToast(`📋 Opened shared playlist: ${data.name}`);
+          }
+        }
+      })
+      .catch(() => {});
+  }, [isAuthenticated, shareToken, sharePlaylistToken]);
+
   const handleSelectUser = (userId) => {
     setIsLyricsOpen(false);
     navigateTo({ tab: 'user-profile', userId, isLyricsOpen: false });
@@ -1385,19 +1465,28 @@ const MainAppContent = () => {
     return <SetupAdminModal />;
   }
 
-  // Handle Public Shared Track Link (Zero Login Required)
-  if (shareToken) {
-    return (
-      <PublicSharePlayer
-        shareToken={shareToken}
-        onOpenApp={() => {
-          window.location.href = '/';
-        }}
-      />
-    );
-  }
-
+  // Public Share Views ONLY when NOT logged in (logged-in users are handed off to native app)
   if (!isAuthenticated) {
+    if (sharePlaylistToken) {
+      return (
+        <PublicSharePlaylistPlayer
+          shareToken={sharePlaylistToken}
+          onOpenApp={() => {
+            window.location.href = '/';
+          }}
+        />
+      );
+    }
+    if (shareToken) {
+      return (
+        <PublicSharePlayer
+          shareToken={shareToken}
+          onOpenApp={() => {
+            window.location.href = '/';
+          }}
+        />
+      );
+    }
     return <LoginModal />;
   }
 
@@ -1461,6 +1550,11 @@ const MainAppContent = () => {
         {/* Island 2: Center Panel (Main Stage / Content Area - Full-bleed on mobile, Seamless Background) */}
         <main
           ref={mainContentRef}
+          onScroll={(e) => {
+            if (!isLyricsOpen) {
+              savedScrollBeforeLyricsRef.current = e.currentTarget.scrollTop;
+            }
+          }}
           style={
             mobileSwipeOffset !== 0
               ? {
@@ -1475,10 +1569,12 @@ const MainAppContent = () => {
           className={`flex-1 min-w-0 max-w-full bg-black md:bg-surface-island rounded-none md:rounded-lg overflow-y-auto overflow-x-hidden flex flex-col h-full border-0 md:border md:border-border-subtle relative ${isLyricsOpen ? 'pb-0' : 'pb-24'} md:pb-0`}
         >
           {/* Synchronized Lyrics Immersion Mode */}
-          {isLyricsOpen ? (
+          {isLyricsOpen && (
             <LyricsView onClose={() => setIsLyricsOpen(false)} />
-          ) : (
-            <>
+          )}
+
+          {/* Keep active tab view mounted (hidden while Lyrics View is open) to preserve scroll position & local state */}
+          <div className={isLyricsOpen ? 'hidden' : 'contents'}>
               {activeTab === 'home' && (
                 <HomeShelves
                   onSelectAlbum={handleSelectAlbum}
@@ -1581,6 +1677,8 @@ const MainAppContent = () => {
                       onSelectArtist={handleSelectArtist}
                       onContextMenu={handleOpenContextMenu}
                       onPromptTakeOwnership={(pl) => setPlaylistToTakeOwnership(pl)}
+                      onSharePlaylist={handleSharePlaylist}
+                      onPlaylistCloned={() => fetchPlaylists()}
                       showToast={showToast}
                     />
                   ) : (
@@ -1630,8 +1728,7 @@ const MainAppContent = () => {
                 onRefreshScan={handleRefreshScan}
                 hasResolvedIssues={hasResolvedNotifications}
               />
-            </>
-          )}
+          </div>
         </main>
 
         {/* Right Resize Handle (only when Queue Island is open) */}
@@ -1712,12 +1809,14 @@ const MainAppContent = () => {
           onCreatePlaylistPrompt={handleOpenCreatePlaylist}
           onImportSpotifyPrompt={handleOpenImportSpotify}
           onShareTrack={handleShareTrack}
+          onSharePlaylist={handleSharePlaylist}
         />
       )}
 
-      {/* Share Song Modal */}
+      {/* Share Song / Playlist Modal */}
       <ShareModal
         track={trackToShare}
+        playlist={playlistToShare}
         isOpen={isShareModalOpen}
         onClose={handleCloseShareModal}
       />

@@ -3,7 +3,7 @@ import {
   Play, Pause, Trash2, Clock, Music, Shuffle, 
   Search, X, Pencil, ArrowUpDown, Calendar, 
   Square, Check, AlertTriangle, RefreshCw, ExternalLink, UserCheck, Lock,
-  Type, Mic2, Disc3, ChevronDown, ChevronUp, ListOrdered, ListPlus, Layers, MoreVertical
+  Type, Mic2, Disc3, ChevronDown, ChevronUp, ListOrdered, ListPlus, Layers, MoreVertical, Share2, BookmarkPlus
 } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
 import { PlaylistCover } from './PlaylistCover';
@@ -54,9 +54,13 @@ export const PlaylistDetail = ({
   onSelectArtist, 
   onContextMenu,
   onPromptTakeOwnership,
+  onSharePlaylist,
+  onPlaylistCloned,
 }) => {
   const [playlist, setPlaylist] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [isCloning, setIsCloning] = useState(false);
+  const [hasCloned, setHasCloned] = useState(false);
   
   // Spotify Live Sync State
   const [spotifyStatus, setSpotifyStatus] = useState(null);
@@ -575,6 +579,8 @@ export const PlaylistDetail = ({
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
+      // Ignore keyboard shortcuts when PlaylistDetail is hidden (e.g. Lyrics View is open)
+      if (tracklistAnchorRef.current && tracklistAnchorRef.current.offsetParent === null) return;
 
       const currentSelectedIds = selectedTrackIdsRef.current;
       const currentTracks = tracksRef.current;
@@ -688,8 +694,25 @@ export const PlaylistDetail = ({
       // 4. Plain ArrowUp / ArrowDown to switch selected song & scroll into view
       // Note: Ctrl/Cmd + ArrowUp/Down is reserved for volume control in App.jsx
       if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) {
-        if (currentTracks.length === 0) return;
+        if (currentTracks.length === 0 || currentSelectedIds.size === 0) return;
+
+        // Only hijack arrow keys if the currently focused/selected track is visible in the viewport;
+        // otherwise let the browser perform natural keyboard scrolling.
+        const anchorTrack =
+          (currentLastIdx !== null && currentLastIdx >= 0 && currentTracks[currentLastIdx]) ||
+          currentTracks.find((t) => currentSelectedIds.has(t.id));
+        const anchorEl = anchorTrack ? document.querySelector(`[data-track-id="${anchorTrack.id}"]`) : null;
+        if (anchorEl) {
+          const rect = anchorEl.getBoundingClientRect();
+          if (rect.bottom < 0 || rect.top > window.innerHeight) {
+            return;
+          }
+        } else {
+          return;
+        }
+
         e.preventDefault();
+        const scrollBehavior = e.repeat ? 'auto' : 'smooth';
 
         if (e.code === 'ArrowDown') {
           let nextIdx = 0;
@@ -717,7 +740,7 @@ export const PlaylistDetail = ({
             lastSelectedTrackIdxRef.current = nextIdx;
 
             const el = document.querySelector(`[data-track-id="${nextTrack.id}"]`);
-            if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+            if (el) el.scrollIntoView({ block: 'nearest', behavior: scrollBehavior });
           }
         } else if (e.code === 'ArrowUp') {
           let prevIdx = currentTracks.length - 1;
@@ -745,7 +768,7 @@ export const PlaylistDetail = ({
             lastSelectedTrackIdxRef.current = prevIdx;
 
             const el = document.querySelector(`[data-track-id="${prevTrack.id}"]`);
-            if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+            if (el) el.scrollIntoView({ block: 'nearest', behavior: scrollBehavior });
           }
         }
         return;
@@ -1173,6 +1196,55 @@ export const PlaylistDetail = ({
               <span className="absolute bottom-1 left-1/2 -translate-x-1/2 w-1.5 h-1.5 rounded-full bg-brand-500" />
             )}
           </button>
+
+          {/* Share Playlist Button */}
+          {onSharePlaylist && (
+            <button
+              onClick={() => onSharePlaylist(playlist)}
+              className="w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center text-content-secondary hover:text-white hover:bg-white/10 active:scale-90 transition shrink-0"
+              title="Share playlist"
+            >
+              <Share2 size={18} className="sm:w-5 sm:h-5 text-purple-400" />
+            </button>
+          )}
+
+          {/* Save / Clone Playlist to Library (when viewing another member's shared playlist) */}
+          {playlist && playlist.is_owner === false && (
+            <button
+              disabled={isCloning || hasCloned}
+              onClick={async () => {
+                if (isCloning || hasCloned) return;
+                setIsCloning(true);
+                try {
+                  const res = await fetch(`/api/playlists/${playlist.id}/clone`, {
+                    method: 'POST',
+                    credentials: 'include',
+                  });
+                  if (res.ok) {
+                    const cloned = await res.json();
+                    setHasCloned(true);
+                    showToast(`✨ Saved "${playlist.name}" to your playlists!`);
+                    onPlaylistCloned?.(cloned);
+                  } else {
+                    showToast('⚠️ Failed to save playlist');
+                  }
+                } catch {
+                  showToast('⚠️ Failed to save playlist');
+                } finally {
+                  setIsCloning(false);
+                }
+              }}
+              className={`px-3.5 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 transition active:scale-95 shrink-0 ${
+                hasCloned
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                  : 'bg-white/10 hover:bg-white/20 text-white border border-white/10'
+              }`}
+              title="Save a copy of this playlist to your library"
+            >
+              {hasCloned ? <Check size={14} /> : <BookmarkPlus size={14} />}
+              <span>{hasCloned ? 'Saved' : isCloning ? 'Saving...' : 'Save to Library'}</span>
+            </button>
+          )}
 
           {/* Playlist Options 3-Dots Button */}
           <button

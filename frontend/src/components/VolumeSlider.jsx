@@ -104,6 +104,22 @@ export const VolumeSlider = ({
     }
   }, [disabled, isMuted, onUnmute, onChange, calculateVolumeFromPointer]);
 
+  const syncHoverOnRelease = useCallback((e) => {
+    if (!trackRef.current) {
+      setIsHovering(false);
+      return;
+    }
+    const rect = trackRef.current.getBoundingClientRect();
+    const inside =
+      e.clientX >= rect.left &&
+      e.clientX <= rect.right &&
+      e.clientY >= rect.top &&
+      e.clientY <= rect.bottom;
+    if (!inside) {
+      setIsHovering(false);
+    }
+  }, []);
+
   const handlePointerUp = useCallback((e) => {
     if (!isPointerDownRef.current) return;
 
@@ -114,7 +130,8 @@ export const VolumeSlider = ({
     isPointerDownRef.current = false;
     isDraggingRef.current = false;
     setIsDragging(false);
-  }, []);
+    syncHoverOnRelease(e);
+  }, [syncHoverOnRelease]);
 
   const handlePointerCancel = useCallback((e) => {
     if (!isPointerDownRef.current) return;
@@ -126,7 +143,8 @@ export const VolumeSlider = ({
     isPointerDownRef.current = false;
     isDraggingRef.current = false;
     setIsDragging(false);
-  }, []);
+    syncHoverOnRelease(e);
+  }, [syncHoverOnRelease]);
 
   const handleMouseEnter = useCallback(() => {
     if (!disabled) setIsHovering(true);
@@ -167,12 +185,18 @@ export const VolumeSlider = ({
     onChange(Math.round(nextVol * 100) / 100);
   }, [disabled, effectiveVolume, isMuted, onUnmute, onChange]);
 
+  const wheelStateRef = useRef({ disabled, isMuted, volume, onChange, onUnmute });
+  useEffect(() => {
+    wheelStateRef.current = { disabled, isMuted, volume, onChange, onUnmute };
+  }, [disabled, isMuted, volume, onChange, onUnmute]);
+
   useEffect(() => {
     const el = trackRef.current;
     if (!el) return;
 
     const handleWheelEvent = (e) => {
-      if (disabled || !onChange) return;
+      const { disabled: isDis, isMuted: muted, volume: vol, onChange: changeCb, onUnmute: unmuteCb } = wheelStateRef.current;
+      if (isDis || !changeCb) return;
       e.preventDefault();
       e.stopPropagation();
 
@@ -181,16 +205,15 @@ export const VolumeSlider = ({
       const absDelta = Math.abs(e.deltaY);
       const step = absDelta < 30 ? 0.02 : 0.04;
       const change = e.deltaY < 0 ? step : -step;
-      const cur = isMuted ? 0 : volume;
+      const cur = muted ? 0 : vol;
       const nextVol = Math.max(0, Math.min(1, Math.round((cur + change) * 100) / 100));
 
-      if (isMuted && nextVol > 0 && onUnmute) {
-        onUnmute();
+      if (muted && nextVol > 0 && unmuteCb) {
+        unmuteCb();
       }
 
-      onChange(nextVol);
+      changeCb(nextVol);
       setIsWheelScrolling(true);
-      setIsHovering(true);
 
       // Align hover tooltip badge directly over the moving thumb knob
       const rect = el.getBoundingClientRect();
@@ -204,6 +227,7 @@ export const VolumeSlider = ({
       }
       wheelTimeoutRef.current = setTimeout(() => {
         setIsWheelScrolling(false);
+        wheelTimeoutRef.current = null;
       }, 750);
     };
 
@@ -212,7 +236,7 @@ export const VolumeSlider = ({
       el.removeEventListener('wheel', handleWheelEvent);
       if (wheelTimeoutRef.current) clearTimeout(wheelTimeoutRef.current);
     };
-  }, [disabled, isMuted, volume, onChange, onUnmute]);
+  }, []);
 
   useEffect(() => {
     return () => {

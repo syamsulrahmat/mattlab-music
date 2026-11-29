@@ -30,6 +30,7 @@ export const ContextMenu = ({
   onCreatePlaylistPrompt,
   onImportSpotifyPrompt,
   onShareTrack,
+  onSharePlaylist,
 }) => {
   const menuRef = useRef(null);
   const { 
@@ -716,6 +717,19 @@ export const ContextMenu = ({
           </button>
 
           <div className="h-[1px] bg-white/10 my-1 mx-2" />
+
+          {onSharePlaylist && (
+            <button
+              onClick={() => {
+                onClose();
+                onSharePlaylist(data);
+              }}
+              className="w-full text-left px-3.5 py-2 hover:bg-surface-hover hover:text-content-primary flex items-center gap-2.5 transition text-content-secondary hover:text-white"
+            >
+              <Share2 size={15} className="text-purple-400" />
+              <span>Share playlist</span>
+            </button>
+          )}
 
           {/* Rename Playlist - Available on all playlists */}
           <button

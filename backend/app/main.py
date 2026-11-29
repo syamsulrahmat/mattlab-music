@@ -138,6 +138,66 @@ def client_error_endpoint(data: ClientError):
 
 FRONTEND_DIST = Path("/app/frontend_dist")
 
+def _inject_og_tags(html_content: str, title: str, desc: str, cover_url: str, share_url: str, og_type: str) -> str:
+    og_tags = f"""
+    <!-- Open Graph / Social Media Meta Tags -->
+    <title>{title} | MattLab Music</title>
+    <meta property="og:title" content="{title}" />
+    <meta property="og:description" content="{desc}" />
+    <meta property="og:image" content="{cover_url}" />
+    <meta property="og:url" content="{share_url}" />
+    <meta property="og:type" content="{og_type}" />
+    <meta property="og:site_name" content="MattLab Music" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="{title}" />
+    <meta name="twitter:description" content="{desc}" />
+    <meta name="twitter:image" content="{cover_url}" />
+    """
+    return html_content.replace("</head>", f"{og_tags}\n</head>")
+
+
+@app.get("/share/playlist/{share_token}", response_class=HTMLResponse)
+async def serve_playlist_share_page(share_token: str, request: Request):
+    """Serve SPA index.html with dynamically injected Open Graph meta tags for shared playlists."""
+    index_file = FRONTEND_DIST / "index.html"
+    if not index_file.exists():
+        return HTMLResponse("<!DOCTYPE html><html><head><title>MattLab Music</title></head><body>MattLab Music Playlist</body></html>")
+
+    html_content = index_file.read_text(encoding="utf-8")
+
+    try:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT p.id, p.name, u.display_name, u.username,
+                       (SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = p.id) AS track_count,
+                       (SELECT a.id FROM playlist_tracks pt
+                        JOIN tracks t ON pt.track_id = t.id
+                        JOIN albums a ON t.album_id = a.id
+                        WHERE pt.playlist_id = p.id AND a.cover_path IS NOT NULL
+                        ORDER BY pt.position ASC LIMIT 1) AS first_album_id
+                FROM shared_playlists sp
+                JOIN playlists p ON sp.playlist_id = p.id
+                LEFT JOIN users u ON p.user_id = u.id
+                WHERE sp.share_token = ?
+            """, (share_token,))
+            row = cursor.fetchone()
+
+        if row:
+            base_url = str(request.base_url).rstrip("/")
+            curator = row["display_name"] or row["username"] or "MattLab Member"
+            title = f"{row['name']}"
+            desc = f"Curated by {curator} • {row['track_count']} songs • Listen on MattLab Music"
+            album_id = row["first_album_id"] or 0
+            cover_url = f"{base_url}/api/covers/{album_id}"
+            share_url = f"{base_url}/share/playlist/{share_token}"
+            html_content = _inject_og_tags(html_content, title, desc, cover_url, share_url, "music.playlist")
+    except Exception as e:
+        logger.warning(f"[Share] Playlist meta tag injection error: {e}")
+
+    return HTMLResponse(content=html_content)
+
+
 @app.get("/share/{share_token}", response_class=HTMLResponse)
 async def serve_share_page(share_token: str, request: Request):
     """Serve SPA index.html with dynamically injected Open Graph meta tags for social media link unfurling."""
@@ -166,22 +226,7 @@ async def serve_share_page(share_token: str, request: Request):
             desc = f"Listen to {row['title']} by {row['artist_name']} ({row['album_title']}) on MattLab Music"
             cover_url = f"{base_url}/api/covers/{row['album_id']}"
             share_url = f"{base_url}/share/{share_token}"
-
-            og_tags = f"""
-    <!-- Open Graph / Social Media Meta Tags -->
-    <title>{title} | MattLab Music</title>
-    <meta property="og:title" content="{title}" />
-    <meta property="og:description" content="{desc}" />
-    <meta property="og:image" content="{cover_url}" />
-    <meta property="og:url" content="{share_url}" />
-    <meta property="og:type" content="music.song" />
-    <meta property="og:site_name" content="MattLab Music" />
-    <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="{title}" />
-    <meta name="twitter:description" content="{desc}" />
-    <meta name="twitter:image" content="{cover_url}" />
-            """
-            html_content = html_content.replace("</head>", f"{og_tags}\n</head>")
+            html_content = _inject_og_tags(html_content, title, desc, cover_url, share_url, "music.song")
     except Exception as e:
         logger.warning(f"[Share] Meta tag injection error: {e}")
 
