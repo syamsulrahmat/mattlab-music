@@ -18,6 +18,7 @@ services:
       - COVERS_DIR=/data/covers
       - DOWNLOADS_DIR=/downloads
       - DEMUCS_SERVICE_URL=http://demucs:8000
+      - AUTO_REPAIR_ENABLED=true
     ports:
       - "8085:8085"
       - "4533:8085"

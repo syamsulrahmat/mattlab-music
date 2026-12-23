@@ -1228,15 +1228,17 @@ export const PlayerProvider = ({ children }) => {
       setIsBuffering(false);
       setIsPlaying(false);
 
-      // Silent auto-healing beacon if track hits decode or media error
-      if (currentTrack?.id) {
+      // Report only real decode failures. Network errors, aborts, and unsupported sources
+      // say nothing about the file on the server.
+      const mediaError = e.target.error;
+      if (currentTrack?.id && mediaError?.code === MediaError.MEDIA_ERR_DECODE) {
         try {
           fetch('/api/library/report-broken', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               track_id: currentTrack.id,
-              error: e.target?.error?.message || 'media_decode_error',
+              error: (mediaError.message || 'media_decode_error').slice(0, 200),
             }),
           }).catch(() => {});
         } catch (_) {}

@@ -28,7 +28,9 @@ from PIL import Image
 import io
 import re
 
-from app.database import get_db
+from app import quarantine
+from app.audio_check import BROKEN, HEALTHY, check_audio_file
+from app.database import get_db, normalize_search
 from app.scanner import MUSIC_DIR, COVERS_DIR, get_album_hash, save_cover_image
 
 logger = logging.getLogger("DevRepairService")
@@ -110,10 +112,54 @@ def titles_match(target: str, candidate: str) -> bool:
     return overlap >= min(len(t_words), len(c_words)) * 0.6
 
 
-def resolve_canonical_metadata(artist: str, title: str, album: Optional[str] = None) -> Optional[Dict[str, Any]]:
+STRICT_MAX_DELTA_SECONDS = 6.0
+MIN_OFFICIAL_SECONDS = 45  # shorter results are ringtones and previews
+VERSION_WORDS = {"live", "remix", "acoustic", "demo", "mashup", "reverb", "instrumental", "rehearsal"}
+
+
+def _words(text: Optional[str]) -> List[str]:
+    return re.sub(r'[^\w\s]', ' ', normalize_search(text)).split()
+
+
+def _contains_words(text: Optional[str], phrase: Optional[str]) -> bool:
+    """True if all words of `phrase` appear next to each other in `text`."""
+    words, wanted = _words(text), _words(phrase)
+    return bool(wanted) and any(
+        words[i:i + len(wanted)] == wanted for i in range(len(words) - len(wanted) + 1)
+    )
+
+
+def _select_strict_match(
+    results: List[Dict[str, Any]], artist: str, title: str, album: Optional[str], expected_duration: Optional[float]
+) -> Optional[Dict[str, Any]]:
+    """
+    Same title and same artist only, never a best guess. When the broken file still
+    declares its real length, a release of another length is a different version.
+    """
+    wanted_title = _words(clean_title_for_search(title))
+    matches = [
+        item for item in results
+        if wanted_title
+        and _words(clean_title_for_search(item.get("trackName", ""))) == wanted_title
+        and _contains_words(item.get("artistName"), artist)
+        and item.get("trackTimeMillis", 0) > MIN_OFFICIAL_SECONDS * 1000
+    ]
+    if expected_duration:
+        def delta(item: Dict[str, Any]) -> float:
+            return abs(item["trackTimeMillis"] / 1000.0 - expected_duration)
+        matches = sorted((m for m in matches if delta(m) <= STRICT_MAX_DELTA_SECONDS), key=delta)
+    same_album = [m for m in matches if _words(m.get("collectionName")) == _words(album)]
+    return next(iter(same_album or matches), None)
+
+
+def resolve_canonical_metadata(
+    artist: str, title: str, album: Optional[str] = None,
+    strict: bool = False, expected_duration: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
     """
     Queries iTunes Search API to resolve exact canonical track duration,
     official title/artist names, and 1400x1400 cover art URL.
+    With `strict`, returns None unless title and artist really match.
     """
     clean_artist = artist.split(",")[0].split("/")[0].split("&")[0].strip()
     clean_title = clean_title_for_search(title)
@@ -130,7 +176,12 @@ def resolve_canonical_metadata(artist: str, title: str, album: Optional[str] = N
 
             # Find best matching result
             best = None
-            for item in results:
+            if strict:
+                best = _select_strict_match(results, clean_artist, title, album, expected_duration)
+                if not best:
+                    return None
+
+            for item in results if not best else []:
                 it_artist = item.get("artistName", "").lower()
                 it_title = item.get("trackName", "")
                 dur_ms = item.get("trackTimeMillis", 0)
@@ -221,11 +272,14 @@ def is_cover_or_unwanted(video_title: str, uploader: str, target_artist: str, ta
 
     return False
 
-def search_and_verify_candidates(artist: str, title: str, canonical_dur: float) -> Optional[Dict[str, Any]]:
+def search_and_verify_candidates(
+    artist: str, title: str, canonical_dur: float, strict: bool = False
+) -> Optional[Dict[str, Any]]:
     """
     Searches YouTube for candidate releases and picks the best match whose
     duration is within ±6 seconds of the canonical duration.
     Prioritizes explicit studio releases, official Topic channels, and rejects clean/radio edits.
+    With `strict`, the video must also name the song and the artist.
     """
     clean_artist = artist.split(",")[0].split("/")[0].strip()
     queries = [
@@ -288,6 +342,14 @@ def search_and_verify_candidates(artist: str, title: str, canonical_dur: float) 
                     
                     # Tolerance: 6s or max 5% for long tracks
                     max_allowed_delta = max(6.0, canonical_dur * 0.05)
+                    if strict:
+                        max_allowed_delta = STRICT_MAX_DELTA_SECONDS
+                        if not _contains_words(v_title, clean_title_for_search(title)):
+                            continue
+                        if (set(_words(v_title)) - set(_words(title))) & VERSION_WORDS:
+                            continue
+                        if not _contains_words(f"{v_title} {v_uploader or ''}", clean_artist):
+                            continue
                     if delta > max_allowed_delta:
                         continue
 
@@ -335,7 +397,9 @@ def search_and_verify_candidates(artist: str, title: str, canonical_dur: float) 
 
 # ── FFmpeg Integrity Verification & Extraction ─────────────────────────────
 
-def download_and_verify_audio(candidate_url: str, canonical_dur: float, temp_dir: Path) -> Optional[Path]:
+def download_and_verify_audio(
+    candidate_url: str, canonical_dur: float, temp_dir: Path, strict: bool = False
+) -> Optional[Path]:
     """
     Downloads audio via yt-dlp, converts to 320k MP3, and runs an FFmpeg stream integrity
     check to guarantee zero corrupt audio frames.
@@ -365,17 +429,16 @@ def download_and_verify_audio(candidate_url: str, canonical_dur: float, temp_dir
         downloaded_mp3 = mp3_files[0]
 
         # 1. Verify stream integrity with FFmpeg
-        cmd = ["ffmpeg", "-v", "error", "-i", str(downloaded_mp3), "-f", "null", "-"]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        if result.returncode != 0 or "Error" in result.stderr:
-            logger.warning(f"FFmpeg stream check reported errors: {result.stderr.strip()}")
+        check = check_audio_file(downloaded_mp3)
+        if check.status != HEALTHY:
+            logger.warning(f"Downloaded audio failed the decode check: {check.detail}")
             return None
 
         # 2. Verify actual audio length
         audio = MP3(str(downloaded_mp3))
         actual_dur = audio.info.length
-        max_delta = max(8.0, canonical_dur * 0.06)
-        if abs(actual_dur - canonical_dur) > max_delta:
+        max_delta = STRICT_MAX_DELTA_SECONDS if strict else max(8.0, canonical_dur * 0.06)
+        if abs(actual_dur - canonical_dur) > max_delta or abs(check.decoded_seconds - canonical_dur) > max_delta:
             logger.warning(f"Downloaded audio length ({actual_dur:.1f}s) diverged from canonical ({canonical_dur:.1f}s)")
             return None
 
@@ -427,21 +490,49 @@ def fetch_highres_cover_image(artist: str, album: str, title: Optional[str] = No
 
 # ── Public Repair Actions ──────────────────────────────────────────────────
 
-def repair_track_audio(track_id: int) -> Dict[str, Any]:
+def _tag_new_file(path: Path, track: Any, cover_bytes: Optional[bytes]) -> None:
+    """Write the library's own metadata into a freshly downloaded MP3."""
+    try:
+        audio = MP3(str(path), ID3=EasyID3)
+        audio["title"] = track["title"]
+        audio["artist"] = track["artist"]
+        audio["album"] = track["album"]
+        audio["albumartist"] = track["artist"]
+        audio["tracknumber"] = str(track["track_number"] or 1)
+        audio["discnumber"] = str(track["disc_number"] or 1)
+        audio.save()
+    except Exception as tag_err:
+        logger.warning(f"EasyID3 notice: {tag_err}")
+
+    if cover_bytes:
+        try:
+            audio_id3 = MP3(str(path), ID3=ID3)
+            audio_id3.tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=cover_bytes))
+            audio_id3.save()
+        except Exception as apic_err:
+            logger.warning(f"Cover embed notice: {apic_err}")
+
+
+def repair_track_audio(
+    track_id: int, origin: str = "admin", reason: str = "Requested by admin",
+    strict: bool = False, expected_duration: Optional[float] = None,
+) -> Dict[str, Any]:
     """
     Full audio re-download & verification pipeline:
     1. Look up track metadata.
     2. Resolve canonical duration from iTunes.
     3. Multi-candidate YouTube search with strict duration matching.
     4. 320k MP3 extraction and FFmpeg integrity verification.
-    5. Clean ID3 tagging + cover embedding.
-    6. Atomic file replacement and cache purge.
+    5. Clean ID3 tagging + cover embedding, before the file enters the library.
+    6. The old file goes to quarantine and the new one takes its place.
+
+    `strict` is required when no person has chosen this track: without an official
+    duration and a clear title and artist match, the file is left alone.
     """
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT t.id, t.title, t.file_path, t.duration_seconds, t.file_format,
-                   al.id as album_id, al.title as album, al.cover_path,
+            SELECT t.*, al.id as album_id, al.title as album, al.cover_path,
                    ar.id as artist_id, ar.name as artist
             FROM tracks t
             JOIN albums al ON t.album_id = al.id
@@ -456,14 +547,16 @@ def repair_track_audio(track_id: int) -> Dict[str, Any]:
     title = row["title"]
     artist = row["artist"]
     album = row["album"]
-    album_id = row["album_id"]
     old_file_path = Path(row["file_path"])
     old_dur = row["duration_seconds"] or 0
 
     _log_repair_event(f"Starting audio repair for #{track_id}: '{title}' by {artist} (current: {old_dur}s)")
 
     # 1. Resolve canonical metadata
-    canonical = resolve_canonical_metadata(artist, title, album)
+    canonical = resolve_canonical_metadata(artist, title, album, strict=strict, expected_duration=expected_duration)
+    if strict and not canonical:
+        _log_repair_event(f"No official release matches #{track_id}; file left unchanged")
+        return {"success": False, "error": "No matching official release found"}
     if canonical:
         canonical_dur = canonical["canonical_duration"]
         _log_repair_event(f"Canonical duration resolved: {canonical_dur}s via iTunes ('{canonical['canonical_title']}')")
@@ -473,7 +566,7 @@ def repair_track_audio(track_id: int) -> Dict[str, Any]:
         _log_repair_event(f"iTunes metadata not found; using baseline duration: {canonical_dur}s")
 
     # 2. Search & verify candidate
-    candidate = search_and_verify_candidates(artist, title, canonical_dur)
+    candidate = search_and_verify_candidates(artist, title, canonical_dur, strict=strict)
     if not candidate:
         _log_repair_event(f"❌ No valid YouTube candidate matched duration {canonical_dur}s within tolerance")
         return {
@@ -486,105 +579,38 @@ def repair_track_audio(track_id: int) -> Dict[str, Any]:
     # 3. Download & verify audio
     temp_dir = Path(tempfile.mkdtemp(prefix="repair_audio_"))
     try:
-        downloaded_mp3 = download_and_verify_audio(candidate["url"], canonical_dur, temp_dir)
+        downloaded_mp3 = download_and_verify_audio(candidate["url"], canonical_dur, temp_dir, strict=strict)
         if not downloaded_mp3:
             _log_repair_event("❌ Audio download or FFmpeg stream integrity check failed")
             return {"success": False, "error": "Downloaded stream failed FFmpeg integrity check"}
 
-        # Target final file path
-        output_dir = old_file_path.parent
-        output_dir.mkdir(parents=True, exist_ok=True)
-        final_mp3_path = output_dir / f"{title}.mp3"
-
-        # Move file into place
-        shutil.move(str(downloaded_mp3), str(final_mp3_path))
-
-        # 4. Tagging
-        try:
-            audio = MP3(str(final_mp3_path), ID3=EasyID3)
-            audio["title"] = title
-            audio["artist"] = artist
-            audio["album"] = album
-            audio["albumartist"] = artist
-            audio.save()
-        except Exception as tag_err:
-            logger.warning(f"EasyID3 notice: {tag_err}")
-
-        # 5. Embed cover art if available
-        cover_jpg = output_dir / "cover.jpg"
+        # 4. Tagging and cover art
+        cover_jpg = old_file_path.parent / "cover.jpg"
         cover_bytes = None
-        if cover_jpg.exists():
-            try:
-                with open(cover_jpg, "rb") as cf:
-                    cover_bytes = cf.read()
-            except Exception:
-                pass
-        elif canonical and canonical.get("cover_url"):
-            try:
+        try:
+            if cover_jpg.exists():
+                cover_bytes = cover_jpg.read_bytes()
+            elif canonical and canonical.get("cover_url"):
                 cover_bytes = fetch_highres_cover_image(artist, album, title)
-                if cover_bytes:
-                    with open(cover_jpg, "wb") as cf:
-                        cf.write(cover_bytes)
-            except Exception:
-                pass
+        except Exception as cover_err:
+            logger.warning(f"Cover art notice: {cover_err}")
+        _tag_new_file(downloaded_mp3, row, cover_bytes)
 
-        if cover_bytes:
-            try:
-                audio_id3 = MP3(str(final_mp3_path), ID3=ID3)
-                audio_id3.tags.add(APIC(
-                    encoding=3,
-                    mime="image/jpeg",
-                    type=3,
-                    desc="Cover",
-                    data=cover_bytes
-                ))
-                audio_id3.save()
-            except Exception as apic_err:
-                logger.warning(f"Cover embed notice: {apic_err}")
-
-        # 6. Read actual stats
-        new_audio = MP3(str(final_mp3_path))
+        # 5. Read actual stats
+        new_audio = MP3(str(downloaded_mp3))
         new_dur = round(new_audio.info.length, 2)
         new_bitrate = getattr(new_audio.info, "bitrate", 320000)
-        new_size = final_mp3_path.stat().st_size
+        new_size = downloaded_mp3.stat().st_size
 
-        # Delete old file if name or extension differed
-        if old_file_path != final_mp3_path and old_file_path.exists():
-            try:
-                old_file_path.unlink()
-            except Exception:
-                pass
-
-        # Purge stale sibling formats (.flac, .m4a, .wav)
-        for ext in [".flac", ".m4a", ".wav", ".aac"]:
-            sib = output_dir / f"{title}{ext}"
-            if sib.exists() and sib != final_mp3_path:
-                try:
-                    sib.unlink()
-                except Exception:
-                    pass
-
-        # Purge transcode cache
-        transcode_dir = Path("/data/transcodes")
-        if transcode_dir.exists():
-            for tc in transcode_dir.glob(f"{track_id}_*"):
-                try:
-                    tc.unlink()
-                except Exception:
-                    pass
-
-        # Update database
-        now_time = time.time()
-        with get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                UPDATE tracks
-                SET file_path = ?, file_format = 'mp3', duration_seconds = ?,
-                    file_size = ?, bitrate = ?, mtime = ?,
-                    lufs_i = NULL, gain_db = NULL, true_peak = NULL
-                WHERE id = ?
-            """, (str(final_mp3_path), new_dur, new_size, new_bitrate, now_time, track_id))
-            conn.commit()
+        # 6. Quarantine the old file and install the new one
+        try:
+            quarantine.install_replacement(dict(row), downloaded_mp3, new_dur, new_bitrate, origin, reason)
+        except quarantine.QuarantineFull:
+            _log_repair_event("Quarantine is full; file left unchanged")
+            raise
+        except quarantine.QuarantineError as e:
+            _log_repair_event(f"❌ Replacement not installed for #{track_id}: {e}")
+            return {"success": False, "error": str(e)}
 
         _log_repair_event(f"✨ Successfully repaired track #{track_id}: '{title}' -> {new_dur}s (was {old_dur}s)")
         return {
@@ -875,8 +901,45 @@ def audit_library_issues() -> Dict[str, Any]:
 
 # ── Batch Worker Thread ───────────────────────────────────────────────────
 
+BATCH_SECOND_CHECK_DELAY_SECONDS = 5
+
+
+def _repair_if_proven_broken(track_id: int) -> Dict[str, Any]:
+    """The audit only lists suspects. Replace a file only if two full decodes fail."""
+    with get_db() as conn:
+        row = conn.execute("SELECT file_path FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    if not row:
+        return {"success": False, "error": "Track not found"}
+
+    check = check_audio_file(Path(row["file_path"]))
+    if check.status == BROKEN:
+        time.sleep(BATCH_SECOND_CHECK_DELAY_SECONDS)
+        check = check_audio_file(Path(row["file_path"]))
+    if check.status == HEALTHY:
+        _log_repair_event(f"Track #{track_id} is healthy; file left unchanged")
+        return {"success": True, "unchanged": True}
+    if check.status != BROKEN:
+        _log_repair_event(f"Track #{track_id} could not be checked ({check.detail}); file left unchanged")
+        return {"success": False, "error": check.detail}
+    return repair_track_audio(
+        track_id, reason=check.detail, strict=True, expected_duration=check.declared_seconds
+    )
+
+
 def _batch_worker(job_type: str):
-    global _repair_state
+    try:
+        _run_batch(job_type)
+    except Exception as e:
+        logger.exception("Batch repair stopped by an error")
+        _log_repair_event(f"❌ Batch repair stopped: {type(e).__name__}")
+    finally:
+        with _repair_state_lock:
+            _repair_state["is_running"] = False
+            _repair_state["current_item"] = None
+            _repair_state["end_time"] = time.time()
+
+
+def _run_batch(job_type: str):
     audit = audit_library_issues()
 
     if job_type == "audio":
@@ -906,7 +969,7 @@ def _batch_worker(job_type: str):
             with _repair_state_lock:
                 _repair_state["current_item"] = f"Audio: {name}"
 
-            res = repair_track_audio(tid)
+            res = _repair_if_proven_broken(tid)
             with _repair_state_lock:
                 _repair_state["processed"] += 1
                 if res.get("success"):
@@ -930,11 +993,6 @@ def _batch_worker(job_type: str):
                 else:
                     _repair_state["failed"] += 1
             time.sleep(0.5)
-
-    with _repair_state_lock:
-        _repair_state["is_running"] = False
-        _repair_state["current_item"] = None
-        _repair_state["end_time"] = time.time()
 
     summary = f"✨ Batch repair '{job_type}' finished: {_repair_state['succeeded']}/{total} succeeded, {_repair_state['failed']} failed."
     _log_repair_event(summary)

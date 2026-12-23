@@ -4,9 +4,12 @@ Provides targeted audio re-download, 1400x1400 cover art cascade,
 library integrity audit, and background batch healing.
 """
 
-from fastapi import APIRouter, HTTPException, Query, BackgroundTasks
-from typing import Optional, Dict, Any
+from fastapi import APIRouter, Depends, HTTPException, Query
+from typing import Any, Dict
 
+from app import quarantine
+from app.auth import get_current_admin
+from app.auto_healer import get_healer_status
 from app.database import get_db
 from app.repair_service import (
     repair_track_audio,
@@ -17,7 +20,14 @@ from app.repair_service import (
     get_repair_status,
 )
 
-router = APIRouter(tags=["Developer Repair"])
+router = APIRouter(tags=["Developer Repair"], dependencies=[Depends(get_current_admin)])
+
+
+def _repair_audio(track_id: int) -> Dict[str, Any]:
+    try:
+        return repair_track_audio(track_id)
+    except quarantine.QuarantineFull as e:
+        return {"success": False, "error": str(e)}
 
 
 @router.get("/audit")
@@ -77,7 +87,7 @@ def search_tracks_for_repair(q: str = Query(..., min_length=1)):
 @router.post("/track/{track_id}/audio")
 def trigger_track_audio_repair(track_id: int):
     """Re-downloads official audio for track using canonical duration verification."""
-    res = repair_track_audio(track_id)
+    res = _repair_audio(track_id)
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("error", "Audio repair failed"))
     return res
@@ -95,7 +105,7 @@ def trigger_track_cover_repair(track_id: int):
 @router.post("/track/{track_id}/full")
 def trigger_track_full_repair(track_id: int):
     """Re-downloads audio AND pulls 1400x1400 cover artwork."""
-    audio_res = repair_track_audio(track_id)
+    audio_res = _repair_audio(track_id)
     cover_res = repair_track_cover(track_id)
     return {
         "success": audio_res.get("success") or cover_res.get("success"),
@@ -133,6 +143,26 @@ def trigger_batch_covers_repair():
         "message": "Batch cover art fetch started in background" if started else "A repair job is already running",
         "status": get_repair_status(),
     }
+
+
+@router.get("/quarantine")
+def list_quarantine():
+    """Files replaced in the last 30 days, and the state of automatic repair."""
+    return {
+        "files": quarantine.list_held(),
+        "used_bytes": quarantine.get_quarantine_bytes(),
+        "max_bytes": quarantine.MAX_QUARANTINE_BYTES,
+        "auto_repair": get_healer_status(),
+    }
+
+
+@router.post("/quarantine/{entry_id}/restore")
+def restore_quarantined_file(entry_id: int):
+    """Put the old file back. The track is not repaired automatically again."""
+    try:
+        return {"success": True, **quarantine.restore(entry_id)}
+    except (quarantine.QuarantineError, OSError) as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 
 @router.get("/status")

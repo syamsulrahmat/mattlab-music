@@ -3,7 +3,7 @@ import logging
 from typing import Optional, List, Dict, Any
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Request, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from app.database import get_db, normalize_search
 from app.auth import get_current_user_optional, get_current_user
 from app.popularity import backfill_library_popularity_background
@@ -1280,59 +1280,16 @@ async def search_library(
     return resp
 
 
-@router.get("/library/health")
-def get_library_health():
-    """Returns count and list of broken tracks, plus live healer background status."""
-    from app.auto_healer import find_broken_tracks, get_healer_status
-    broken = find_broken_tracks()
-    status = get_healer_status()
-    return {
-        "broken_count": len(broken),
-        "broken_tracks": broken[:50],
-        "status": status,
-    }
-
-
-@router.post("/library/heal")
-def trigger_library_healing():
-    """Triggers background auto-healing for all broken tracks in the library."""
-    from app.auto_healer import start_auto_heal_background, get_healer_status
-    started = start_auto_heal_background()
-    return {
-        "started": started,
-        "message": "Auto-healing started in background" if started else "Auto-healing is already in progress",
-        "status": get_healer_status(),
-    }
-
-
-@router.post("/library/heal-track/{track_id}")
-def heal_single_track(track_id: int):
-    """Triggers background repair for a specific track ID."""
-    import threading
-    from app.auto_healer import heal_track
-    thread = threading.Thread(target=heal_track, args=(track_id,), daemon=True)
-    thread.start()
-    return {
-        "success": True,
-        "message": f"Repair started for track #{track_id}",
-    }
-
-
 class ReportBrokenRequest(BaseModel):
     track_id: int
-    error: Optional[str] = None
+    error: Optional[str] = Field(default=None, max_length=2000)
 
 
 @router.post("/library/report-broken")
-def report_broken_track(req: ReportBrokenRequest):
-    """Silent on-playback reporting: queues a track for background auto-repair if player hits decode errors."""
-    import threading
-    from app.auto_healer import heal_track, unmark_track_healed
-    unmark_track_healed(req.track_id)
-    thread = threading.Thread(target=heal_track, args=(req.track_id,), daemon=True)
-    thread.start()
-    return {
-        "success": True,
-        "message": f"Track #{req.track_id} queued for auto-repair",
-    }
+def report_broken_track(req: ReportBrokenRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Playback problem reported by the player. The server checks the file itself before anything is repaired."""
+    from app.auto_healer import enqueue_report
+    if not enqueue_report(req.track_id, "player", req.error):
+        raise HTTPException(status_code=404, detail="Track not found")
+    return {"success": True}
 

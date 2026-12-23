@@ -1,413 +1,261 @@
 """
-Auto-Healer Service for MattLab Music
-Automatically discovers and fixes corrupted, truncated, or broken audio files in the library.
-Preserves track IDs, playlist positions, favorites, and user stats.
+Automatic repair of broken tracks.
+
+A track becomes a candidate through a player report or an abnormal file size, and is
+replaced only after a full decode has failed twice, in separate runs. The replacement
+must match the official duration. The old file goes to quarantine (see quarantine.py).
 """
 
-import os
-import sys
-import time
-import shutil
 import logging
-import tempfile
 import threading
-from pathlib import Path
-from typing import List, Dict, Any, Optional
+import time
+from typing import Any, Dict, Optional
 
-import yt_dlp
-from mutagen.mp3 import MP3
-from mutagen.easyid3 import EasyID3
-from mutagen.id3 import ID3, APIC
-
+from app import quarantine
+from app.audio_check import BROKEN, HEALTHY, check_audio_file
+from app.config import AUTO_REPAIR_ENABLED
 from app.database import get_db
-from app.scanner import MUSIC_DIR, COVERS_DIR
 
 logger = logging.getLogger("AutoHealer")
 
-# Global healing state
+DAY = 86400
+RUN_INTERVAL_SECONDS = 3600
+SECOND_CHECK_DELAY_SECONDS = 1800
+RETRY_DELAY_SECONDS = 7 * DAY
+MAX_ATTEMPTS = 3
+MAX_REPLACEMENTS_PER_DAY = 5
+RECHECK_HEALTHY_AFTER_SECONDS = 7 * DAY
+MAX_ERROR_LENGTH = 200
+
+# Statuses in broken_track_reports:
+#   pending   waiting for the first check       suspect   failed once, waiting for the second check
+#   waiting   broken, no replacement yet        healthy   decoded completely
+#   replaced  repaired                          gave_up   no replacement after MAX_ATTEMPTS
+#   ignored   restored by an admin, never repaired automatically again
+DUE_STATUSES = ("pending", "suspect", "waiting")
+
+_run_lock = threading.Lock()
 _state_lock = threading.Lock()
-_healing_state = {
+_state: Dict[str, Any] = {
+    "enabled": AUTO_REPAIR_ENABLED,
     "is_running": False,
-    "total": 0,
-    "healed": 0,
-    "failed": 0,
-    "current_track": None,
+    "current_track_id": None,
     "last_run": None,
-    "log": []
+    "last_error": None,
 }
+
+
+def _set_state(**changes: Any) -> None:
+    with _state_lock:
+        _state.update(changes)
 
 
 def get_healer_status() -> Dict[str, Any]:
     with _state_lock:
-        return dict(_healing_state)
-
-
-def mark_track_healed(track_id: int):
-    """Marks a track as verified/healed so it's not repeatedly re-downloaded."""
-    try:
-        with get_db() as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS library_healed_tracks (track_id INTEGER PRIMARY KEY, healed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
-            conn.execute("INSERT OR REPLACE INTO library_healed_tracks (track_id) VALUES (?)", (track_id,))
-            conn.commit()
-    except Exception as e:
-        logger.warning(f"Could not mark track #{track_id} healed: {e}")
-
-
-def unmark_track_healed(track_id: int):
-    """Removes a track from healed cache when an error is reported by the player."""
-    try:
-        with get_db() as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS library_healed_tracks (track_id INTEGER PRIMARY KEY, healed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
-            conn.execute("DELETE FROM library_healed_tracks WHERE track_id = ?", (track_id,))
-            conn.commit()
-    except Exception as e:
-        logger.warning(f"Could not unmark track #{track_id}: {e}")
-
-
-def is_preview_capped(duration_seconds: float) -> bool:
-    """Detects 30s or 180s (3-min) hard preview caps from streaming rips."""
-    if duration_seconds is None:
-        return True
-    # 3-minute Apple Music / Web preview cap
-    if 179.8 <= duration_seconds <= 180.2:
-        return True
-    # 30-second snippet preview cap
-    if 29.8 <= duration_seconds <= 30.2:
-        return True
-    return False
-
-
-def find_broken_tracks() -> List[Dict[str, Any]]:
-    """Scans SQLite database and file system to find damaged or preview-capped tracks."""
-    broken = []
+        status = dict(_state)
     with get_db() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS library_healed_tracks (track_id INTEGER PRIMARY KEY, healed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT t.id, t.title, ar.name as artist, al.title as album, 
-                   t.file_path, t.duration_seconds, t.file_size
-            FROM tracks t
-            JOIN artists ar ON t.artist_id = ar.id
-            JOIN albums al ON t.album_id = al.id
-            WHERE t.id NOT IN (SELECT track_id FROM library_healed_tracks)
-        """)
-        tracks = cursor.fetchall()
-
-    for r in tracks:
-        tid = r["id"]
-        title = r["title"]
-        artist = r["artist"]
-        album = r["album"]
-        fp = r["file_path"]
-        dur = r["duration_seconds"] or 0
-        fsize = r["file_size"] or 0
-
-        # Check 1: File missing on disk
-        if not os.path.exists(fp):
-            broken.append({
-                "id": tid,
-                "title": title,
-                "artist": artist,
-                "album": album,
-                "file_path": fp,
-                "duration": dur,
-                "reason": "missing_file"
-            })
-            continue
-
-        # Check 2: 3-min or 30-sec preview cap (skip legitimate short skits/interludes)
-        if is_preview_capped(dur):
-            title_lower = title.lower()
-            if "skit" in title_lower or "interlude" in title_lower or "intro" in title_lower or "outro" in title_lower:
-                continue
-            broken.append({
-                "id": tid,
-                "title": title,
-                "artist": artist,
-                "album": album,
-                "file_path": fp,
-                "duration": dur,
-                "reason": "preview_capped_180s" if dur > 100 else "preview_capped_30s"
-            })
-            continue
-
-        # Check 3: Suspiciously small (< 1MB for tracks > 60s)
-        if dur > 60 and fsize < 1_000_000:
-            broken.append({
-                "id": tid,
-                "title": title,
-                "artist": artist,
-                "album": album,
-                "file_path": fp,
-                "duration": dur,
-                "reason": "truncated_file_size"
-            })
-            continue
-
-    return broken
+        rows = conn.execute("SELECT status, COUNT(*) AS c FROM broken_track_reports GROUP BY status").fetchall()
+    status["reports"] = {r["status"]: r["c"] for r in rows}
+    return status
 
 
-def heal_track(track_id: int) -> bool:
+def _fingerprint(track: Any) -> str:
+    return f"{track['file_path']}|{track['mtime']}|{track['file_size']}"
+
+
+def enqueue_report(track_id: int, source: str, error: Optional[str] = None) -> bool:
     """
-    Heals a specific track:
-    1. If a full-length sibling already exists in the library:
-       Re-links playlist_tracks and favorites to the full sibling and deletes the truncated preview file.
-    2. If no full copy exists:
-       Downloads pristine 320k MP3 audio via yt-dlp, tags with ID3/APIC, and safely updates SQLite.
+    Queue a track for checking. Reports never repair anything by themselves, and
+    repeated reports for the same file do not cause repeated checks.
+    Returns False if the track does not exist.
     """
+    now = time.time()
     with get_db() as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT t.id, t.title, ar.name as artist, al.title as album, 
-                   t.file_path, t.duration_seconds
-            FROM tracks t
-            JOIN artists ar ON t.artist_id = ar.id
-            JOIN albums al ON t.album_id = al.id
-            WHERE t.id = ?
-        """, (track_id,))
-        row = cursor.fetchone()
-
-        if not row:
-            logger.error(f"Track ID {track_id} not found in database")
+        conn.execute("BEGIN IMMEDIATE")
+        track = conn.execute("SELECT file_path, mtime, file_size FROM tracks WHERE id = ?", (track_id,)).fetchone()
+        if not track:
             return False
+        fingerprint = _fingerprint(track)
+        error = (error or "")[:MAX_ERROR_LENGTH]
+        report = conn.execute("SELECT * FROM broken_track_reports WHERE track_id = ?", (track_id,)).fetchone()
 
-        title = row["title"]
-        artist = row["artist"]
-        album = row["album"]
-        old_file_path = Path(row["file_path"])
-        old_dur = row["duration_seconds"]
-
-        # Strategy 1: Check if a full-length, non-truncated sibling exists in the library!
-        clean_first_artist = artist.split(",")[0].split("/")[0].strip().lower()
-        cursor.execute("""
-            SELECT t.id, t.file_path, t.duration_seconds, t.file_size
-            FROM tracks t
-            JOIN artists ar ON t.artist_id = ar.id
-            WHERE LOWER(t.title) = LOWER(?) AND t.id != ? 
-              AND (
-                  LOWER(ar.name) = LOWER(?)
-                  OR LOWER(ar.name) LIKE '%' || ? || '%'
-                  OR LOWER(?) LIKE '%' || LOWER(ar.name) || '%'
-              )
-              AND t.duration_seconds > 185
-            ORDER BY t.duration_seconds DESC
-        """, (title, track_id, artist, clean_first_artist, clean_first_artist))
-        sibling = cursor.fetchone()
-
-        if sibling and os.path.exists(sibling["file_path"]):
-            sibling_id = sibling["id"]
-            logger.info(f"Found full existing sibling for #{track_id} '{title}': #{sibling_id} ({sibling['duration_seconds']}s). Re-linking playlists & removing truncated copy.")
-
-            cursor.execute("UPDATE playlist_tracks SET track_id = ? WHERE track_id = ?", (sibling_id, track_id))
-            cursor.execute("UPDATE OR IGNORE favorites SET track_id = ? WHERE track_id = ?", (sibling_id, track_id))
-            cursor.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
-            conn.commit()
-
-            if old_file_path.exists() and str(old_file_path) != str(sibling["file_path"]):
-                try:
-                    old_file_path.unlink()
-                    logger.info(f"Removed old truncated file: {old_file_path.name}")
-                except Exception as e:
-                    logger.warning(f"Could not remove old file: {e}")
-
-            mark_track_healed(sibling_id)
+        if not report:
+            conn.execute("""
+                INSERT INTO broken_track_reports (track_id, source, last_error, fingerprint, status, next_attempt_at)
+                VALUES (?, ?, ?, ?, 'pending', ?)
+            """, (track_id, source, error, fingerprint, now))
             return True
 
-        # Strategy 2: Check if final MP3 path already exists in library under another ID
-        output_dir = old_file_path.parent
-        output_dir.mkdir(parents=True, exist_ok=True)
-        final_mp3_path = output_dir / f"{title}.mp3"
+        file_changed = report["fingerprint"] != fingerprint
+        healthy_long_ago = (
+            report["status"] == "healthy" and now - (report["checked_at"] or 0) > RECHECK_HEALTHY_AFTER_SECONDS
+        )
+        if report["status"] != "ignored" and (file_changed or healthy_long_ago):
+            conn.execute("""
+                UPDATE broken_track_reports
+                SET status = 'pending', attempts = 0, next_attempt_at = ?, fingerprint = ?
+                WHERE track_id = ?
+            """, (now, fingerprint, track_id))
+        conn.execute("""
+            UPDATE broken_track_reports
+            SET report_count = report_count + 1, source = ?, last_error = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE track_id = ?
+        """, (source, error, track_id))
+    return True
 
-        cursor.execute("SELECT id, duration_seconds FROM tracks WHERE file_path = ? AND id != ?", (str(final_mp3_path), track_id))
-        conflicting_row = cursor.fetchone()
-        if conflicting_row:
-            conflict_id = conflicting_row["id"]
-            logger.info(f"Target path {final_mp3_path.name} already in DB as track #{conflict_id}. Re-linking playlists.")
-            cursor.execute("UPDATE playlist_tracks SET track_id = ? WHERE track_id = ?", (conflict_id, track_id))
-            cursor.execute("UPDATE OR IGNORE favorites SET track_id = ? WHERE track_id = ?", (conflict_id, track_id))
-            cursor.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
-            conn.commit()
-            if old_file_path.exists() and old_file_path != final_mp3_path:
-                try:
-                    old_file_path.unlink()
-                except Exception:
-                    pass
-            mark_track_healed(conflict_id)
-            return True
 
-    # Strategy 3: Download clean 320k release from scratch
-    logger.info(f"Downloading clean 320k audio for #{track_id}: '{title}' by {artist} (current duration: {old_dur}s)")
-    temp_dir = Path(tempfile.mkdtemp(prefix="heal_"))
-    temp_tmpl = str(temp_dir / "%(title)s.%(ext)s")
+def _enqueue_abnormal_sizes() -> None:
+    """Under 1 MB for more than a minute of audio. Each version of a file is queued once."""
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT t.id, t.file_path, t.mtime, t.file_size, r.fingerprint
+            FROM tracks t
+            LEFT JOIN broken_track_reports r ON r.track_id = t.id
+            WHERE t.duration_seconds > 60 AND t.file_size < 1000000
+        """).fetchall()
+    for row in rows:
+        if row["fingerprint"] != _fingerprint(row):
+            enqueue_report(row["id"], "file_size", f"{row['file_size']} bytes")
 
-    query = f"ytsearch1:{artist} {title} audio"
-    ydl_opts = {
-        "format": "bestaudio/best",
-        "outtmpl": temp_tmpl,
-        "postprocessors": [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
-            "preferredquality": "320",
-        }],
-        "quiet": True,
-        "no_warnings": True,
-    }
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([query])
+def _update_report(track_id: int, **fields: Any) -> None:
+    assignments = ", ".join(f"{name} = ?" for name in fields)
+    with get_db() as conn:
+        conn.execute(
+            f"UPDATE broken_track_reports SET {assignments}, updated_at = CURRENT_TIMESTAMP WHERE track_id = ?",
+            (*fields.values(), track_id),
+        )
 
-        mp3_files = list(temp_dir.glob("*.mp3"))
-        if not mp3_files:
-            logger.error(f"yt-dlp produced no mp3 for {artist} - {title}")
-            return False
 
-        downloaded_mp3 = mp3_files[0]
-        shutil.move(str(downloaded_mp3), str(final_mp3_path))
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-        # Apply clean ID3 tags
-        try:
-            audio = MP3(str(final_mp3_path), ID3=EasyID3)
-            audio["title"] = title
-            audio["artist"] = artist
-            audio["album"] = album
-            audio["albumartist"] = artist
-            audio.save()
-        except Exception as tag_err:
-            logger.warning(f"ID3 EasyTag notice: {tag_err}")
-
-        # Try to embed clean APIC cover art from local album folder if available
-        try:
-            cover_jpg = output_dir / "cover.jpg"
-            if cover_jpg.exists():
-                with open(cover_jpg, "rb") as cf:
-                    img_data = cf.read()
-                audio_id3 = MP3(str(final_mp3_path), ID3=ID3)
-                audio_id3.tags.add(APIC(
-                    encoding=3,
-                    mime="image/jpeg",
-                    type=3,
-                    desc="Cover",
-                    data=img_data
-                ))
-                audio_id3.save()
-        except Exception as cov_err:
-            logger.warning(f"Cover embed notice: {cov_err}")
-
-        # Read actual audio info
-        new_audio = MP3(str(final_mp3_path))
-        new_dur = round(new_audio.info.length, 2)
-        new_bitrate = getattr(new_audio.info, "bitrate", 320000)
-        new_size = final_mp3_path.stat().st_size
-
-        # Delete old file if path changed (.m4a or .flac -> .mp3)
-        if old_file_path != final_mp3_path and old_file_path.exists():
-            try:
-                old_file_path.unlink()
-                logger.info(f"Removed old corrupt file: {old_file_path.name}")
-            except Exception as e:
-                logger.warning(f"Could not remove old file {old_file_path}: {e}")
-
-        # Also purge any other corrupt siblings with same base name in output dir (.flac, .m4a)
-        for ext in [".flac", ".m4a", ".wav", ".aac"]:
-            sibling_corrupt = output_dir / f"{title}{ext}"
-            if sibling_corrupt.exists() and sibling_corrupt != final_mp3_path:
-                try:
-                    sibling_corrupt.unlink()
-                    logger.info(f"Purged sibling corrupt file: {sibling_corrupt.name}")
-                except Exception:
-                    pass
-
-        # Purge stale cached transcodes for this track
-        transcode_dir = Path("/data/transcodes")
-        if transcode_dir.exists():
-            for tc in transcode_dir.glob(f"{track_id}_*.mp3"):
-                try:
-                    tc.unlink()
-                    logger.info(f"Purged stale transcode: {tc.name}")
-                except Exception:
-                    pass
-
-        # Update existing track record in-place
-        with get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                UPDATE tracks
-                SET file_path = ?, file_format = 'mp3', duration_seconds = ?, 
-                    file_size = ?, bitrate = ?, mtime = ?
-                WHERE id = ?
-            """, (str(final_mp3_path), new_dur, new_size, new_bitrate, time.time(), track_id))
-            conn.commit()
-
-        mark_track_healed(track_id)
-        logger.info(f"Successfully healed track #{track_id}: '{title}' -> duration {new_dur}s (was {old_dur}s)")
-        return True
-
-    except Exception as e:
-        logger.error(f"Heal failed for track #{track_id} '{title}': {e}")
-        shutil.rmtree(temp_dir, ignore_errors=True)
+def _can_replace(file_size: int, now: float) -> bool:
+    if quarantine.count_automatic_replacements_since(now - DAY) >= MAX_REPLACEMENTS_PER_DAY:
+        logger.info("Daily replacement limit reached; continuing later")
         return False
+    if not quarantine.has_room_for(file_size):
+        logger.info("Quarantine is full; continuing when older files expire")
+        return False
+    return True
 
 
-def _heal_worker():
-    """Background worker thread that processes all broken tracks."""
-    global _healing_state
-    broken = find_broken_tracks()
-    total = len(broken)
+def _record_failed_attempt(report: Any, reason: str, retry_at: float) -> None:
+    attempts = report["attempts"] + 1
+    gave_up = attempts >= MAX_ATTEMPTS
+    _update_report(
+        report["track_id"], attempts=attempts, result=reason[:MAX_ERROR_LENGTH],
+        status="gave_up" if gave_up else "waiting", next_attempt_at=retry_at,
+    )
+    logger.info(f"Track #{report['track_id']} left unchanged (attempt {attempts}/{MAX_ATTEMPTS}): {reason}")
 
-    with _state_lock:
-        _healing_state["is_running"] = True
-        _healing_state["total"] = total
-        _healing_state["healed"] = 0
-        _healing_state["failed"] = 0
-        _healing_state["log"] = []
 
-    logger.info(f"Starting Auto-Heal run: {total} broken tracks detected.")
+def _process(report: Any, now: float) -> None:
+    from app.repair_service import repair_track_audio
 
-    for item in broken:
-        tid = item["id"]
-        title = item["title"]
-        artist = item["artist"]
+    track_id = report["track_id"]
+    with get_db() as conn:
+        track = conn.execute("SELECT * FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    if not track:
+        return
 
-        with _state_lock:
-            _healing_state["current_track"] = f"{artist} - {title}"
+    status = report["status"]
+    fingerprint = _fingerprint(track)
+    if report["fingerprint"] != fingerprint:
+        status = "pending"  # a different file: earlier evidence no longer counts
 
-        ok = heal_track(tid)
+    # Skip the expensive decode when a proven file could not be replaced anyway.
+    if status != "pending" and not _can_replace(track["file_size"] or 0, now):
+        return
 
-        with _state_lock:
-            if ok:
-                _healing_state["healed"] += 1
-                _healing_state["log"].append(f"Healed: {artist} - {title}")
-            else:
-                _healing_state["failed"] += 1
-                _healing_state["log"].append(f"Failed: {artist} - {title}")
+    check = check_audio_file(track["file_path"])
+    logger.info(f"Checked track #{track_id}: {check.status} ({check.detail})")
 
-        time.sleep(0.5)
+    if check.status == HEALTHY:
+        _update_report(track_id, status="healthy", result=check.detail, checked_at=now, fingerprint=fingerprint)
+        return
+    if check.status != BROKEN:
+        _update_report(track_id, result=check.detail, next_attempt_at=now + DAY)
+        return
+    if status == "pending":
+        _update_report(
+            track_id, status="suspect", result=check.detail, checked_at=now, fingerprint=fingerprint,
+            next_attempt_at=now + SECOND_CHECK_DELAY_SECONDS,
+        )
+        return
 
-    with _state_lock:
-        _healing_state["is_running"] = False
-        _healing_state["current_track"] = None
-        _healing_state["last_run"] = time.time()
-
-    logger.info(f"Auto-Heal completed: {_healing_state['healed']} healed, {_healing_state['failed']} failed.")
-
-    summary = f"✨ *MattLab Music: Library Auto-Healing Finished*\n• Repaired {_healing_state['healed']}/{total} damaged tracks with pristine 320k releases."
     try:
-        import subprocess
-        if os.path.exists("/usr/local/bin/tg-notify"):
-            subprocess.run(["/usr/local/bin/tg-notify", "--dev", summary], check=False)
+        result = repair_track_audio(
+            track_id, origin="auto", reason=check.detail, strict=True, expected_duration=check.declared_seconds
+        )
+    except quarantine.QuarantineFull:
+        return
+    except Exception as e:
+        _record_failed_attempt(report, f"{type(e).__name__}: {e}", now)
+        return
+
+    if not result.get("success"):
+        _record_failed_attempt(report, result.get("error", "Repair failed"), now + RETRY_DELAY_SECONDS)
+        return
+
+    with get_db() as conn:
+        new_track = conn.execute("SELECT file_path, mtime, file_size FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    _update_report(
+        track_id, status="replaced", result=check.detail, checked_at=now, fingerprint=_fingerprint(new_track)
+    )
+
+
+def run_once(now: Optional[float] = None) -> None:
+    """One healing pass, one track at a time. Does nothing if the music folder is unavailable."""
+    now = time.time() if now is None else now
+    if not _run_lock.acquire(blocking=False):
+        return
+    _set_state(is_running=True, last_error=None)
+    try:
+        if not quarantine.is_music_dir_ready():
+            logger.warning("Music folder is empty or unreadable; nothing done")
+            return
+        quarantine.recover_interrupted()
+        quarantine.purge_expired(now)
+        _enqueue_abnormal_sizes()
+
+        with get_db() as conn:
+            due = conn.execute(f"""
+                SELECT * FROM broken_track_reports
+                WHERE status IN ({', '.join('?' * len(DUE_STATUSES))}) AND next_attempt_at <= ?
+                ORDER BY next_attempt_at
+            """, (*DUE_STATUSES, now)).fetchall()
+        for report in due:
+            _set_state(current_track_id=report["track_id"])
+            try:
+                _process(report, now)
+            except Exception as e:
+                logger.exception(f"Could not process track #{report['track_id']}")
+                _set_state(last_error=type(e).__name__)
+    except Exception as e:
+        _set_state(last_error=type(e).__name__)
+        raise
+    finally:
+        _set_state(is_running=False, current_track_id=None, last_run=time.time())
+        _run_lock.release()
+
+
+def _worker() -> None:
+    while True:
+        time.sleep(RUN_INTERVAL_SECONDS)
+        try:
+            run_once()
+        except Exception:
+            logger.exception("Healing run failed; trying again in the next run")
+
+
+def start_auto_healer() -> bool:
+    """Start the hourly worker. The first run happens one interval after startup."""
+    if not AUTO_REPAIR_ENABLED:
+        logger.info("Automatic repair is disabled (AUTO_REPAIR_ENABLED)")
+        return False
+    # Only touches files if the previous process was cut off in the middle of a replacement.
+    # Waiting for the first run would let a scan delete that track from the library.
+    try:
+        quarantine.recover_interrupted()
     except Exception:
-        pass
-
-
-def start_auto_heal_background() -> bool:
-    """Launches the background auto-heal worker if not already running."""
-    with _state_lock:
-        if _healing_state["is_running"]:
-            return False
-        _healing_state["is_running"] = True
-
-    thread = threading.Thread(target=_heal_worker, daemon=True)
-    thread.start()
+        logger.exception("Could not check for interrupted replacements")
+    threading.Thread(target=_worker, daemon=True, name="AutoHealer").start()
     return True

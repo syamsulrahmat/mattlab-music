@@ -254,6 +254,41 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_shared_playlists_token ON shared_playlists(share_token);
         CREATE INDEX IF NOT EXISTS idx_shared_playlists_pid ON shared_playlists(playlist_id);
 
+        CREATE TABLE IF NOT EXISTS broken_track_reports (
+            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+            source TEXT NOT NULL,
+            last_error TEXT DEFAULT '',
+            report_count INTEGER DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'pending',
+            result TEXT,
+            fingerprint TEXT,
+            attempts INTEGER DEFAULT 0,
+            checked_at REAL,
+            next_attempt_at REAL NOT NULL DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
+        -- No foreign key: the record must outlive its track so the file can still be purged.
+        CREATE TABLE IF NOT EXISTS quarantined_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            track_id INTEGER NOT NULL,
+            original_path TEXT NOT NULL,
+            quarantine_path TEXT,
+            incoming_path TEXT NOT NULL,
+            target_path TEXT NOT NULL,
+            track_snapshot TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            origin TEXT NOT NULL,
+            reason TEXT,
+            quarantined_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            status TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_quarantined_files_status ON quarantined_files(status, expires_at);
+        CREATE INDEX IF NOT EXISTS idx_broken_track_reports_due ON broken_track_reports(status, next_attempt_at);
+
         CREATE INDEX IF NOT EXISTS idx_broadcast_comments_bid ON broadcast_comments(broadcast_id);
 
         CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album_id);

@@ -40,7 +40,8 @@ def _wake_drive_sync():
     try:
         # os.listdir is the lightest syscall that forces the kernel to
         # spin up the drive — it reads the directory inode from disk.
-        entries = os.listdir(MUSIC_DIR)
+        # Dot folders are skipped: the quarantine may be on another disk than the music.
+        entries = [name for name in os.listdir(MUSIC_DIR) if not name.startswith(".")]
         if entries:
             # Stat the first file to ensure the drive heads actually seek
             first = os.path.join(str(MUSIC_DIR), entries[0])
